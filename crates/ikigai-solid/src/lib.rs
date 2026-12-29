@@ -41,6 +41,30 @@ fn dns_name(host: &str) -> Option<String> {
     .then(|| host.to_ascii_lowercase())
 }
 
+/// A host table configuration error, suitable for an operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapError {
+    InvalidPod(String),
+    DuplicatePod(String),
+    InvalidHost(String),
+    DuplicateHost(String),
+    RootTooLong(String),
+}
+
+impl std::fmt::Display for MapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPod(pod) => write!(f, "Pod {pod:?} is not a valid pod key."),
+            Self::DuplicatePod(pod) => write!(f, "Pod {pod:?} is listed more than once."),
+            Self::InvalidHost(host) => write!(f, "Host {host:?} is not a valid DNS name."),
+            Self::DuplicateHost(host) => write!(f, "Host {host:?} is listed more than once."),
+            Self::RootTooLong(pod) => write!(f, "The address for pod {pod:?} is too long."),
+        }
+    }
+}
+
+impl std::error::Error for MapError {}
+
 /// A validated host table. The reverse index holds the canonical HTTPS root of each pod.
 pub struct NameMap {
     hosts: BTreeMap<String, String>,
@@ -51,25 +75,31 @@ pub struct NameMap {
 impl NameMap {
     /// Each row holds a pod key, its canonical DNS name and its aliases.
     /// Invalid keys, repeated pods and ambiguous hosts invalidate the whole table.
-    pub fn by_host(rows: &[(&str, &str, &[&str])]) -> Option<Self> {
+    pub fn by_host(rows: &[(&str, &str, &[&str])]) -> Result<Self, MapError> {
         let mut hosts = BTreeMap::new();
         let mut roots = BTreeMap::new();
         for &(pod, canonical, aliases) in rows {
-            if !pod_key(pod) || roots.contains_key(pod) {
-                return None;
+            if !pod_key(pod) {
+                return Err(MapError::InvalidPod(pod.to_owned()));
             }
-            let canonical = dns_name(canonical)?;
+            if roots.contains_key(pod) {
+                return Err(MapError::DuplicatePod(pod.to_owned()));
+            }
+            let canonical =
+                dns_name(canonical).ok_or_else(|| MapError::InvalidHost(canonical.to_owned()))?;
             if hosts.insert(canonical.clone(), pod.to_owned()).is_some() {
-                return None;
+                return Err(MapError::DuplicateHost(canonical));
             }
             for alias in aliases {
-                if hosts.insert(dns_name(alias)?, pod.to_owned()).is_some() {
-                    return None;
+                let host =
+                    dns_name(alias).ok_or_else(|| MapError::InvalidHost((*alias).to_owned()))?;
+                if hosts.insert(host.clone(), pod.to_owned()).is_some() {
+                    return Err(MapError::DuplicateHost(host));
                 }
             }
             roots.insert(pod.to_owned(), format!("https://{canonical}/"));
         }
-        Some(Self {
+        Ok(Self {
             hosts,
             roots,
             single_owner: None,
@@ -77,19 +107,22 @@ impl NameMap {
     }
 
     /// For pods with one owner, select a configured pod by the first path segment.
-    pub fn single_owner(host: &str, pods: &[&str]) -> Option<Self> {
-        let host = dns_name(host)?;
+    pub fn single_owner(host: &str, pods: &[&str]) -> Result<Self, MapError> {
+        let host = dns_name(host).ok_or_else(|| MapError::InvalidHost(host.to_owned()))?;
         let mut roots = BTreeMap::new();
         for &pod in pods {
             if !pod_key(pod) {
-                return None;
+                return Err(MapError::InvalidPod(pod.to_owned()));
             }
             let root = format!("https://{host}/{pod}/");
-            if !bounded(&root) || roots.insert(pod.to_owned(), root).is_some() {
-                return None;
+            if !bounded(&root) {
+                return Err(MapError::RootTooLong(pod.to_owned()));
+            }
+            if roots.insert(pod.to_owned(), root).is_some() {
+                return Err(MapError::DuplicatePod(pod.to_owned()));
             }
         }
-        Some(Self {
+        Ok(Self {
             hosts: BTreeMap::new(),
             roots,
             single_owner: Some(host),
@@ -137,6 +170,16 @@ impl NameMap {
             Some(subject) => ("acl", subject),
             None => ("document", path),
         };
+        if !subject.split_terminator('/').all(segment) {
+            return None;
+        }
+        if kind == "document"
+            && percent_decode_str(path.rsplit('/').next().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .ends_with(b".acl")
+        {
+            return None;
+        }
         let name = format!("urn:solid:{kind}:pod:{pod}:path:{subject}");
         bounded(&name).then_some(name)
     }

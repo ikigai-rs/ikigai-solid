@@ -20,7 +20,6 @@ fn roots_containers_and_verbatim_paths() {
         ("", "document", ""),
         ("notes/", "document", "notes/"),
         ("a%20b/%2F%3a%25", "document", "a%20b/%2F%3a%25"),
-        ("x%2Eacl", "document", "x%2Eacl"),
         ("x.acl/child", "document", "x.acl/child"),
         (".acl", "acl", ""),
         ("notes/.acl", "acl", "notes/"),
@@ -158,14 +157,14 @@ fn ambiguous_tables_are_refused() {
         ("a", "a.example", &["other.example"]),
         ("b", "OTHER.example", &[]),
     ])
-    .is_none());
-    assert!(NameMap::by_host(&[("a", "a.example", &[]), ("a", "b.example", &[])]).is_none());
+    .is_err());
+    assert!(NameMap::by_host(&[("a", "a.example", &[]), ("a", "b.example", &[])]).is_err());
     for pod in ["", ".", "%2E.", "a/b", "a:path:b", "a?x", "a#b", "a%"] {
-        assert!(NameMap::by_host(&[(pod, "a.example", &[])]).is_none());
-        assert!(NameMap::single_owner("a.example", &[pod]).is_none());
+        assert!(NameMap::by_host(&[(pod, "a.example", &[])]).is_err());
+        assert!(NameMap::single_owner("a.example", &[pod]).is_err());
     }
     for host in ["", "a.example/b", "a@b", "a.example:443", "a..example"] {
-        assert!(NameMap::single_owner(host, &["a"]).is_none());
+        assert!(NameMap::single_owner(host, &["a"]).is_err());
     }
 }
 
@@ -214,4 +213,105 @@ fn size_and_depth_are_bounded_in_both_directions() {
         assert_eq!(map.url(&format!("{name}x/")), None);
     }
     assert_eq!(map.name(&format!("{root}{}", "a".repeat(8192))), None);
+}
+
+#[test]
+fn acl_subjects_and_disguised_suffixes_are_refused() {
+    let mut failures = Vec::new();
+    for (map, root) in [
+        (hosts(), "alice.pods.example/"),
+        (paths(), "home.example/alice/"),
+    ] {
+        for (path, kind, subject) in [
+            ("..acl", "acl", "."),
+            ("...acl", "acl", ".."),
+            ("notes/...acl", "acl", "notes/.."),
+            ("%2e%2e.acl", "acl", "%2e%2e"),
+            ("x%2Eacl", "document", "x%2Eacl"),
+            ("x%2eacl", "document", "x%2eacl"),
+            ("x.%61cl", "document", "x.%61cl"),
+            ("x.ac%6C", "document", "x.ac%6C"),
+        ] {
+            let address = format!("https://{root}{path}");
+            let name = format!("urn:solid:{kind}:pod:alice:path:{subject}");
+            if map.name(&address).is_some() {
+                failures.push(address);
+            }
+            if map.url(&name).is_some() {
+                failures.push(name);
+            }
+        }
+        for path in ["x%2Eacl/", "x.acl%20"] {
+            let address = format!("https://{root}{path}");
+            let name = format!("urn:solid:document:pod:alice:path:{path}");
+            assert_eq!(map.name(&address), Some(name.clone()));
+            assert_eq!(map.url(&name), Some(address));
+        }
+    }
+    assert!(failures.is_empty(), "unexpected mappings: {failures:?}");
+}
+
+#[test]
+fn host_table_errors_explain_the_problem() {
+    use ikigai_solid::MapError;
+    let cases = [
+        (
+            NameMap::by_host(&[("bad/key", "a.example", &[])])
+                .err()
+                .unwrap(),
+            MapError::InvalidPod("bad/key".into()),
+            "Pod \"bad/key\" is not a valid pod key.",
+        ),
+        (
+            NameMap::by_host(&[("a", "a.example", &[]), ("a", "b.example", &[])])
+                .err()
+                .unwrap(),
+            MapError::DuplicatePod("a".into()),
+            "Pod \"a\" is listed more than once.",
+        ),
+        (
+            NameMap::by_host(&[("a", "bad host", &[])]).err().unwrap(),
+            MapError::InvalidHost("bad host".into()),
+            "Host \"bad host\" is not a valid DNS name.",
+        ),
+        (
+            NameMap::by_host(&[("a", "a.example", &[]), ("b", "A.example", &[])])
+                .err()
+                .unwrap(),
+            MapError::DuplicateHost("a.example".into()),
+            "Host \"a.example\" is listed more than once.",
+        ),
+        (
+            NameMap::single_owner(
+                &"a".repeat(63),
+                &[&"a".repeat(8192 - "urn:solid:document:pod::path:".len())],
+            )
+            .err()
+            .unwrap(),
+            MapError::RootTooLong("a".repeat(8192 - "urn:solid:document:pod::path:".len())),
+            "",
+        ),
+    ];
+    for (actual, expected, sentence) in cases {
+        assert_eq!(actual, expected);
+        if !sentence.is_empty() {
+            assert_eq!(actual.to_string(), sentence);
+        }
+    }
+    let long = "a".repeat(8192 - "urn:solid:document:pod::path:".len());
+    assert_eq!(
+        MapError::RootTooLong(long.clone()).to_string(),
+        format!("The address for pod {long:?} is too long.")
+    );
+    assert_eq!(
+        NameMap::single_owner("bad\n", &[])
+            .err()
+            .unwrap()
+            .to_string(),
+        "Host \"bad\\n\" is not a valid DNS name."
+    );
+    assert!(matches!(
+        NameMap::single_owner("a.example", &["a", "a"]),
+        Err(MapError::DuplicatePod(_))
+    ));
 }

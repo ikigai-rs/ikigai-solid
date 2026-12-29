@@ -21,7 +21,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
 | Last reviewed | 2026-12-29 |
-| Next review | when the crate first emits an error sentence, a face or a description |
+| Next review | when the crate adds another error sentence, a face or a description |
 
 ## Commitment
 
@@ -35,7 +35,17 @@ what has not been tested.
 
 ### In scope
 
-The name map returns identifiers or `None`. It emits no sentences. The
+The name map returns identifiers or `None` for addresses and names. Invalid configuration
+returns an operator-facing error. The sentences below are pinned by
+`host_table_errors_explain_the_problem`; quoted values escape control characters:
+
+- `Pod "bad/key" is not a valid pod key.`
+- `Pod "a" is listed more than once.`
+- `Host "bad host" is not a valid DNS name.`
+- `Host "a.example" is listed more than once.`
+- `The address for pod "…" is too long.` (the quoted value is the pod key)
+
+The
 [operator instructions](README.md#pod-addresses) describe pod addresses, DNS records and
 certificates. The tests `aliases_case_and_ports_return_the_canonical_host` and
 `unknown_hosts_and_pods_have_one_refusal` check the address examples and refusal behavior.
@@ -63,19 +73,19 @@ terminal control characters from untrusted input; American English.
 
 ## Conformance status
 
-No conformance claim. There is no output to evaluate yet.
+No conformance claim. The operator errors have not been reviewed with a screen reader.
 
 ## Evidence
 
 | Check | Result | Evidence |
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
-| Refusal sentences pinned by tests | Blocked | the crate emits no refusal yet |
+| Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
 | Text faces read by a screen reader | Blocked | no face exists yet; no screen-reader session has been run |
 
 ## Known limitations
 
-No screen reader review of the operator instructions has been run.
+No screen reader review of the operator instructions or configuration errors has been run.
 
 ## Contributor requirements
 
