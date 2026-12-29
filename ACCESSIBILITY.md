@@ -21,7 +21,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
 | Last reviewed | 2026-12-29 |
-| Next review | when the crate first emits an error sentence, a face or a description |
+| Next review | when the host first serves the fetcher's public sentence (build item B6), or when a face or a description arrives |
 
 ## Commitment
 
@@ -37,20 +37,26 @@ what has not been tested.
 
 What the crate emits today that people read:
 
-- **The outbound fetcher's refusal sentences** (`ikigai_solid::fetch::FetchError`, displayed),
-  one sentence each, starting with "Fetch refused:" or "Fetch failed:", then naming the address
-  and what was wrong: not `https`; a port the issuer policy does not allow; a name that did not
-  resolve; a name that resolves to an address that is not public, with the kind of address in
-  words (`ikigai_solid::address::NotPublic`, displayed: "a loopback address", "a private
-  address", "a link-local address", "an unspecified address", "a multicast address", "the
-  broadcast address", "a shared address space address", "a documentation address", "a
-  benchmarking address", "a reserved address", "this host's own address"); more than 3
-  redirects; a redirect without a usable Location; a profile before the token verified; an issuer
-  this host does not trust; an issuer that failed in the last minute; too many sign-ins being
-  checked at once; a status that is not a success; more than 256 KiB; longer than 5 seconds; a
-  failed connection. Every sentence is pinned exactly by the test
-  `refusal_sentences_are_plain_words` in `crates/ikigai-solid/tests/fetch.rs`. The host will
-  carry them in sign-in error bodies when B6 lands.
+- **The outbound fetcher's public sentence** (`ikigai_solid::fetch::PUBLIC_SENTENCE`, which
+  every `FetchError` displays as): "A profile or key this request needs could not be fetched;
+  try again later." It is the same for every failed fetch, so it tells a stranger nothing about
+  an address. Pinned by `refusal_sentences_are_plain_words` in
+  `crates/ikigai-solid/tests/fetch.rs`. The host will carry it in sign-in error bodies when B6
+  lands.
+- **The operator's sentences** (`FetchError::detail`), for the host's log only, never sent to
+  whoever made the request: one sentence each, starting with "Fetch refused:" or "Fetch
+  failed:", then naming the address and what was wrong: not `https`; a port the issuer policy
+  does not allow; a name that did not resolve; a name that resolves to an address that is not
+  public, with the kind of address in words (`ikigai_solid::address::NotPublic`, displayed: "a
+  loopback address", "a private address", "a link-local address", "an unspecified address", "a
+  multicast address", "the broadcast address", "a shared address space address", "a
+  documentation address", "a benchmarking address", "a reserved address", "this host's own
+  address"); more redirects than the limit; a redirect without a usable Location; a profile
+  before the token verified; an issuer this host does not trust; an issuer that failed recently;
+  too many sign-ins being checked at once; a status that is not a success; more than the size
+  limit; longer than the time limit; a failed connection; an address given with a user name or
+  password (which the sentence does not repeat); a key set fetched again too soon. The numbers
+  are read from the fetcher's `Limits`. Every sentence is pinned exactly by the same test.
 
 Still to come, each listed here with its form and its test when it arrives:
 
@@ -74,7 +80,7 @@ terminal control characters from untrusted input; American English.
 
 ## Conformance status
 
-No conformance claim. The only output is the fetcher's refusal sentences, pinned by a test and
+No conformance claim. The only output is the fetcher's public sentence and the operator's sentences, pinned by a test and
 not yet served.
 
 ## Evidence
@@ -117,6 +123,7 @@ output people read.
 
 - 2026-12-29: first version, for the scaffold.
 - 2026-12-29: the outbound fetcher's refusal sentences (build item B6a).
+- 2026-12-29: one public sentence for every failed fetch; the detail kept for the operator's log.
 
 ## References
 

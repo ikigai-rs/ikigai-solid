@@ -170,7 +170,12 @@ pub struct Fetched {
     pub body: Arc<[u8]>,
 }
 
-/// Why a fetch was refused or failed. Each displays as one sentence that names what went wrong.
+/// Why a fetch was refused or failed.
+///
+/// It displays as [`PUBLIC_SENTENCE`], the same for every failed fetch, which is what a stranger
+/// may be told. [`FetchError::detail`] is the operator's sentence for the log: it names the
+/// address, whether its name resolved and to what kind of address, so it is never shown to
+/// whoever sent the request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FetchError {
     /// The address is not `https`.
@@ -201,55 +206,105 @@ pub enum FetchError {
     TimedOut(Url),
     /// The connection failed.
     Connection(Url),
+    /// The address carries a user name or password. The address kept here is without them.
+    Credentials(Url),
     /// A key set was asked for again sooner than [`Limits::refresh_interval`] after its last
     /// fetch, and no answer is kept.
     RefreshedRecently(Url),
 }
 
+/// The one sentence every failed fetch shows a stranger. It says nothing of the address, its
+/// kind or why.
+pub const PUBLIC_SENTENCE: &str =
+    "A profile or key this request needs could not be fetched; try again later.";
+
 impl fmt::Display for FetchError {
+    /// [`PUBLIC_SENTENCE`], the same for every failed fetch. The detail is [`FetchError::detail`].
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotHttps(u) => write!(f, "Fetch refused: {u} is not an https address."),
-            Self::PortNotAllowed(u) => {
+        f.write_str(PUBLIC_SENTENCE)
+    }
+}
+
+/// [`FetchError::detail`]: the operator's sentence.
+pub struct Detail<'a> {
+    error: &'a FetchError,
+    limits: &'a Limits,
+}
+
+impl FetchError {
+    /// The operator's sentence, for the host's log only: it names the address and why, which a
+    /// stranger must not learn. Its numbers are read from `limits`.
+    pub fn detail<'a>(&'a self, limits: &'a Limits) -> Detail<'a> {
+        Detail {
+            error: self,
+            limits,
+        }
+    }
+}
+
+impl fmt::Display for Detail<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let limits = self.limits;
+        match self.error {
+            FetchError::NotHttps(u) => write!(f, "Fetch refused: {u} is not an https address."),
+            FetchError::PortNotAllowed(u) => {
                 write!(f, "Fetch refused: {u} uses a port other than 443 that the issuer policy does not allow.")
             }
-            Self::NotResolved(u) => write!(
+            FetchError::NotResolved(u) => write!(
                 f,
                 "Fetch failed: the host name of {u} did not resolve to any address."
             ),
-            Self::NotPublic(u, why) => {
+            FetchError::NotPublic(u, why) => {
                 write!(f, "Fetch refused: the host name of {u} resolves to {why}, and only public addresses are fetched.")
             }
-            Self::TooManyRedirects(u) => {
-                write!(f, "Fetch refused: {u} redirected more than 3 times.")
+            FetchError::TooManyRedirects(u) => {
+                write!(
+                    f,
+                    "Fetch refused: {u} redirected more than {} times.",
+                    limits.max_redirects
+                )
             }
-            Self::BadRedirect(u) => {
+            FetchError::BadRedirect(u) => {
                 write!(f, "Fetch failed: {u} redirected without a usable Location.")
             }
-            Self::ProfileBeforeVerified(u) => {
+            FetchError::ProfileBeforeVerified(u) => {
                 write!(f, "Fetch refused: the profile {u} is read only after the token's signature has verified.")
             }
-            Self::IssuerNotAdmitted(u) => write!(
+            FetchError::IssuerNotAdmitted(u) => write!(
                 f,
                 "Fetch refused: the issuer {u} is not one this host trusts."
             ),
-            Self::IssuerFailedRecently(u) => {
+            FetchError::IssuerFailedRecently(u) => {
                 write!(
                     f,
-                    "Fetch refused: the issuer {u} failed in the last minute; try again later."
+                    "Fetch refused: the issuer {u} failed in the last {} seconds; try again later.",
+                    limits.failure_lifetime.as_secs()
                 )
             }
-            Self::Busy => f.write_str(
+            FetchError::Busy => f.write_str(
                 "Fetch refused: too many sign-ins are being checked at once; try again shortly.",
             ),
-            Self::Status(u, s) => write!(f, "Fetch failed: {u} answered with status {s}."),
-            Self::TooLarge(u) => write!(f, "Fetch failed: {u} answered with more than 256 KiB."),
-            Self::TimedOut(u) => write!(f, "Fetch failed: {u} took longer than 5 seconds."),
-            Self::Connection(u) => write!(f, "Fetch failed: the connection to {u} failed."),
-            Self::RefreshedRecently(u) => {
+            FetchError::Status(u, s) => write!(f, "Fetch failed: {u} answered with status {s}."),
+            FetchError::TooLarge(u) => write!(
+                f,
+                "Fetch failed: {u} answered with more than {} KiB.",
+                limits.max_bytes / 1024
+            ),
+            FetchError::TimedOut(u) => write!(
+                f,
+                "Fetch failed: {u} took longer than {} seconds.",
+                limits.timeout.as_secs()
+            ),
+            FetchError::Connection(u) => write!(f, "Fetch failed: the connection to {u} failed."),
+            FetchError::Credentials(u) => write!(
+                f,
+                "Fetch refused: {u} was given with a user name or password, which is never sent."
+            ),
+            FetchError::RefreshedRecently(u) => {
                 write!(
                     f,
-                    "Fetch refused: the key set {u} was fetched less than a minute ago."
+                    "Fetch refused: the key set {u} was fetched less than {} seconds ago.",
+                    limits.refresh_interval.as_secs()
                 )
             }
         }
@@ -334,6 +389,7 @@ impl Fetcher {
 
     async fn get(&self, url: &Url, kind: Kind, start: Start<'_>, refresh: bool) -> Outcome {
         let inner = &self.inner;
+        let url = &plain(url)?;
         let issuer = match start {
             Start::Unauthenticated { issuer } => {
                 if kind == Kind::Profile {
@@ -518,6 +574,14 @@ impl Inner {
             }
         }
         let key = (kind, url.to_string());
+        if result.is_err()
+            && state
+                .cache
+                .get(&key)
+                .is_some_and(|e| e.result.is_ok() && e.until > now)
+        {
+            return;
+        }
         if lifetime.is_zero() {
             state.cache.remove(&key);
             return;
@@ -562,9 +626,10 @@ impl Inner {
                         .location
                         .as_deref()
                         .ok_or_else(|| FetchError::BadRedirect(current.clone()))?;
-                    current = current
+                    let next = current
                         .join(location)
                         .map_err(|_| FetchError::BadRedirect(current.clone()))?;
+                    current = plain(&next)?;
                 }
                 200..=299 => {
                     if answer.body.len() > self.limits.max_bytes {
@@ -617,6 +682,19 @@ impl Inner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// `url` without its fragment (`card#me` and `card` are one document), refused when it carries
+/// a user name or password. The refusal names the address without them.
+fn plain(url: &Url) -> Result<Url, FetchError> {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        return Err(FetchError::Credentials(url));
+    }
+    Ok(url)
 }
 
 /// The system's resolver, through `tokio::net::lookup_host`.

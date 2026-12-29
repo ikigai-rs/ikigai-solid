@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use ikigai_solid::address::{check, NotPublic};
 use ikigai_solid::fetch::{
     Answer, FetchError, Fetcher, IssuerPolicy, Kind, Limits, Resolver, Start, Transport,
-    TransportError,
+    TransportError, PUBLIC_SENTENCE,
 };
 use tokio::sync::Semaphore;
 use url::Url;
@@ -886,16 +886,54 @@ fn refusal_sentences_are_plain_words() {
         (FetchError::BadRedirect(u.clone()), "Fetch failed: https://idp.example/card redirected without a usable Location."),
         (FetchError::ProfileBeforeVerified(u.clone()), "Fetch refused: the profile https://idp.example/card is read only after the token's signature has verified."),
         (FetchError::IssuerNotAdmitted(url("https://idp.example/")), "Fetch refused: the issuer https://idp.example/ is not one this host trusts."),
-        (FetchError::IssuerFailedRecently(url("https://idp.example/")), "Fetch refused: the issuer https://idp.example/ failed in the last minute; try again later."),
+        (FetchError::IssuerFailedRecently(url("https://idp.example/")), "Fetch refused: the issuer https://idp.example/ failed in the last 60 seconds; try again later."),
         (FetchError::Busy, "Fetch refused: too many sign-ins are being checked at once; try again shortly."),
         (FetchError::Status(u.clone(), 500), "Fetch failed: https://idp.example/card answered with status 500."),
         (FetchError::TooLarge(u.clone()), "Fetch failed: https://idp.example/card answered with more than 256 KiB."),
         (FetchError::TimedOut(u.clone()), "Fetch failed: https://idp.example/card took longer than 5 seconds."),
         (FetchError::Connection(u.clone()), "Fetch failed: the connection to https://idp.example/card failed."),
     ];
+    let limits = Limits::default();
     for (error, sentence) in cases {
-        assert_eq!(error.to_string(), sentence);
+        // A stranger is told one sentence for every failed fetch; the operator's log the detail.
+        assert_eq!(error.to_string(), PUBLIC_SENTENCE);
+        assert_eq!(error.detail(&limits).to_string(), sentence);
     }
+    assert_eq!(
+        PUBLIC_SENTENCE,
+        "A profile or key this request needs could not be fetched; try again later."
+    );
+    assert_eq!(
+        FetchError::Credentials(url("https://idp.example/card")).detail(&limits).to_string(),
+        "Fetch refused: https://idp.example/card was given with a user name or password, which is never sent."
+    );
+    assert_eq!(
+        FetchError::RefreshedRecently(url("https://idp.example/jwks"))
+            .detail(&limits)
+            .to_string(),
+        "Fetch refused: the key set https://idp.example/jwks was fetched less than 60 seconds ago."
+    );
+    // The numbers are read from the limits.
+    let other = Limits {
+        max_bytes: 64 * 1024,
+        timeout: Duration::from_secs(2),
+        max_redirects: 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        FetchError::TooLarge(u.clone()).detail(&other).to_string(),
+        "Fetch failed: https://idp.example/card answered with more than 64 KiB."
+    );
+    assert_eq!(
+        FetchError::TimedOut(u.clone()).detail(&other).to_string(),
+        "Fetch failed: https://idp.example/card took longer than 2 seconds."
+    );
+    assert_eq!(
+        FetchError::TooManyRedirects(u.clone())
+            .detail(&other)
+            .to_string(),
+        "Fetch refused: https://idp.example/card redirected more than 1 times."
+    );
     let reasons = [
         (NotPublic::Loopback, "a loopback address"),
         (NotPublic::Private, "a private address"),
@@ -1093,4 +1131,94 @@ fn both_edges_of_every_refused_range() {
             assert_eq!(check(ip(p), &[]), Ok(()), "{p}");
         }
     }
+}
+
+// ---- Credentials, fragments, and failures that keep good keys ----
+
+#[tokio::test]
+async fn an_address_with_a_user_name_or_password_is_refused_without_repeating_them() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default()
+        .ok("https://pub.example/card", "profile", DAY)
+        .redirect("https://pub.example/moved", "https://u:p@pub.example/card");
+    let r = rig(resolver, transport);
+    for given in ["https://u:p@pub.example/card", "https://u@pub.example/card"] {
+        let err = r
+            .fetcher
+            .fetch(&url(given), Kind::Profile, Start::Verified)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FetchError::Credentials(url("https://pub.example/card"))
+        );
+        assert!(!err.detail(&Limits::default()).to_string().contains("u:p"));
+    }
+    assert!(r.transport.calls().is_empty());
+    assert_eq!(
+        r.fetcher
+            .fetch(
+                &url("https://pub.example/moved"),
+                Kind::Profile,
+                Start::Verified
+            )
+            .await,
+        Err(FetchError::Credentials(url("https://pub.example/card")))
+    );
+    assert_eq!(r.transport.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn the_fragment_is_dropped_before_the_cache_and_the_fetch() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default().ok("https://pub.example/card", "profile", DAY);
+    let r = rig(resolver, transport);
+    for u in [
+        "https://pub.example/card#me",
+        "https://pub.example/card",
+        "https://pub.example/card#it",
+    ] {
+        let got = r
+            .fetcher
+            .fetch(&url(u), Kind::Profile, Start::Verified)
+            .await
+            .unwrap();
+        assert_eq!(got.url, url("https://pub.example/card"));
+    }
+    assert_eq!(
+        r.transport.calls(),
+        vec![(
+            "https://pub.example/card".to_owned(),
+            SocketAddr::new(ip(PUBLIC), 443)
+        )]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_refresh_keeps_the_good_keys() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default().ok("https://idp.example/jwks", "keys", DAY);
+    let r = rig(resolver, transport);
+    let jwks = url("https://idp.example/jwks");
+    let idp = url("https://idp.example/");
+    let start = Start::Unauthenticated { issuer: &idp };
+    r.fetcher.fetch(&jwks, Kind::KeySet, start).await.unwrap();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    r.transport.answers.lock().unwrap().insert(
+        jwks.to_string(),
+        Answer {
+            status: 500,
+            location: None,
+            expires_in: None,
+            body: Vec::new(),
+        },
+    );
+    assert_eq!(
+        r.fetcher.refresh(&jwks, start).await,
+        Err(FetchError::Status(jwks.clone(), 500))
+    );
+    // The issuer failed a moment ago, and its good keys still answer.
+    let kept = r.fetcher.fetch(&jwks, Kind::KeySet, start).await.unwrap();
+    assert_eq!(&*kept.body, b"keys");
+    assert_eq!(r.transport.calls().len(), 2);
 }
