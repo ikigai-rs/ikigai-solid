@@ -351,7 +351,14 @@ struct Inner {
 
 impl Fetcher {
     /// A fetcher over a resolver, a transport and the issuer policy. `own` lists this host's
-    /// addresses, which are refused like private ones.
+    /// addresses, which are refused like private ones: it must list the host's public
+    /// addresses, those behind NAT included, since a private one is refused anyway.
+    ///
+    /// The fetcher does not check that a key set's address belongs to the issuer: the caller
+    /// must take the `jwks_uri` from the issuer's own discovery document.
+    ///
+    /// [`SystemResolver`] asks the system on a blocking thread: slow DNS can hold that thread
+    /// longer than [`Limits::timeout`], though the fetch itself gives up at the limit.
     pub fn new(
         resolver: Arc<dyn Resolver>,
         transport: Arc<dyn Transport>,
@@ -606,16 +613,23 @@ impl Inner {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
-            let addr = self.checked_address(&current).await?;
-            let answer = self
-                .transport
-                .get(&current, addr, &self.limits)
-                .await
-                .map_err(|e| match e {
-                    TransportError::Connection => FetchError::Connection(current.clone()),
-                    TransportError::TooLarge => FetchError::TooLarge(current.clone()),
-                    TransportError::TimedOut => FetchError::TimedOut(current.clone()),
-                })?;
+            // Every checked address in order, the next only when one cannot be reached.
+            let mut answer = Err(FetchError::Connection(current.clone()));
+            for addr in self.checked_addresses(&current).await? {
+                answer = self
+                    .transport
+                    .get(&current, addr, &self.limits)
+                    .await
+                    .map_err(|e| match e {
+                        TransportError::Connection => FetchError::Connection(current.clone()),
+                        TransportError::TooLarge => FetchError::TooLarge(current.clone()),
+                        TransportError::TimedOut => FetchError::TimedOut(current.clone()),
+                    });
+                if !matches!(answer, Err(FetchError::Connection(_))) {
+                    break;
+                }
+            }
+            let answer = answer?;
             match answer.status {
                 301 | 302 | 303 | 307 | 308 => {
                     if redirects >= self.limits.max_redirects {
@@ -647,8 +661,8 @@ impl Inner {
     }
 
     /// Checks the address's scheme and port, resolves its name once, refuses it whole if any
-    /// address is not public, and returns the address to connect to.
-    async fn checked_address(&self, url: &Url) -> Result<SocketAddr, FetchError> {
+    /// address is not public, and returns the addresses to connect to, in the resolver's order.
+    async fn checked_addresses(&self, url: &Url) -> Result<Vec<SocketAddr>, FetchError> {
         if url.scheme() != "https" {
             return Err(FetchError::NotHttps(url.clone()));
         }
@@ -667,14 +681,17 @@ impl Inner {
             // `url` gives every `https` address a host; refuse in case that ever changes.
             None => return Err(FetchError::NotResolved(url.clone())),
         };
-        let first = *addresses
-            .first()
-            .ok_or_else(|| FetchError::NotResolved(url.clone()))?;
+        if addresses.is_empty() {
+            return Err(FetchError::NotResolved(url.clone()));
+        }
         for ip in &addresses {
             address::check(*ip, &self.own)
                 .map_err(|why| FetchError::NotPublic(url.clone(), why))?;
         }
-        Ok(SocketAddr::new(first, port))
+        Ok(addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {

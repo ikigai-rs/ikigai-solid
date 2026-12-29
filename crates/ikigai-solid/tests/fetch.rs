@@ -68,6 +68,8 @@ impl Resolver for StubResolver {
 /// Answers each address with its listed answer and records every address it was told to use.
 #[derive(Default)]
 struct StubTransport {
+    /// Addresses that cannot be reached.
+    unreachable: Vec<SocketAddr>,
     answers: Mutex<HashMap<String, Answer>>,
     calls: Mutex<Vec<(String, SocketAddr)>>,
     /// When set, every request waits for a permit first.
@@ -120,6 +122,9 @@ impl Transport for StubTransport {
         _limits: &Limits,
     ) -> Result<Answer, TransportError> {
         self.calls.lock().unwrap().push((u.to_string(), addr));
+        if self.unreachable.contains(&addr) {
+            return Err(TransportError::Connection);
+        }
         if let Some(gate) = &self.gate {
             let _permit = gate.acquire().await.unwrap();
         }
@@ -1221,4 +1226,34 @@ async fn a_failed_refresh_keeps_the_good_keys() {
     let kept = r.fetcher.fetch(&jwks, Kind::KeySet, start).await.unwrap();
     assert_eq!(&*kept.body, b"keys");
     assert_eq!(r.transport.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn the_checked_addresses_are_tried_in_order() {
+    let v6 = "2606:4700:4700::1111";
+    let resolver = StubResolver::default().with("dual.example", &[&[v6, PUBLIC]]);
+    let transport = StubTransport {
+        unreachable: vec![SocketAddr::new(ip(v6), 443)],
+        ..Default::default()
+    }
+    .ok("https://dual.example/card", "profile", DAY);
+    let r = rig(resolver, transport);
+    let got = r
+        .fetcher
+        .fetch(
+            &url("https://dual.example/card"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
+    assert_eq!(&*got.body, b"profile");
+    let tried: Vec<SocketAddr> = r.transport.calls().into_iter().map(|(_, a)| a).collect();
+    assert_eq!(
+        tried,
+        vec![
+            SocketAddr::new(ip(v6), 443),
+            SocketAddr::new(ip(PUBLIC), 443)
+        ]
+    );
 }
