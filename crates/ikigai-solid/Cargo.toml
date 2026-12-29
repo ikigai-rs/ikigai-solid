@@ -9,7 +9,8 @@ repository.workspace = true
 readme = "../../README.md"
 keywords = ["ikigai", "roc", "solid", "rdf", "linked-data"]
 categories = ["web-programming"]
-# A scaffold: nothing is published until the names are built and tested.
 publish = false
 
 [dependencies]
+oxiri = "0.2.11"
+percent-encoding = "2.1"
