@@ -1,0 +1,15 @@
+[package]
+name = "ikigai-solid"
+description = "A Solid server's documents, access rules and changes as ikigai resources, under urn:solid:."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ikigai", "roc", "solid", "rdf", "linked-data"]
+categories = ["web-programming"]
+# A scaffold: nothing is published until the names are built and tested.
+publish = false
+
+[dependencies]
