@@ -158,6 +158,15 @@ fn rig(resolver: StubResolver, transport: StubTransport) -> Rig {
 }
 
 fn rig_with(resolver: StubResolver, transport: StubTransport, own: Vec<IpAddr>) -> Rig {
+    rig_full(resolver, transport, own, Limits::default())
+}
+
+fn rig_full(
+    resolver: StubResolver,
+    transport: StubTransport,
+    own: Vec<IpAddr>,
+    limits: Limits,
+) -> Rig {
     let resolver = Arc::new(resolver);
     let transport = Arc::new(transport);
     let policy = Arc::new(Policy(vec![
@@ -167,13 +176,7 @@ fn rig_with(resolver: StubResolver, transport: StubTransport, own: Vec<IpAddr>) 
         "https://idp4.example/",
         "https://idp5.example/",
     ]));
-    let fetcher = Fetcher::new(
-        resolver.clone(),
-        transport.clone(),
-        policy,
-        own,
-        Limits::default(),
-    );
+    let fetcher = Fetcher::new(resolver.clone(), transport.clone(), policy, own, limits);
     Rig {
         resolver,
         transport,
@@ -744,6 +747,128 @@ async fn an_unknown_kid_refetches_the_key_set_at_most_once_a_minute() {
     assert_eq!(r.transport.calls().len(), 2);
     r.fetcher.refresh(&jwks, Start::Verified).await.unwrap();
     assert_eq!(r.transport.calls().len(), 2);
+}
+
+// ---- The limits with an answer that states no expiry (the real transport's case) ----
+
+#[tokio::test]
+async fn fifty_requests_for_one_issuer_share_one_fetch_with_no_stated_expiry() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let mut transport = StubTransport {
+        gate: Some(Arc::new(Semaphore::new(0))),
+        ..Default::default()
+    };
+    transport = transport.ok(
+        "https://idp.example/.well-known/openid-configuration",
+        "{}",
+        None,
+    );
+    let gate = transport.gate.clone().unwrap();
+    let r = Arc::new(rig(resolver, transport));
+    let mut running = Vec::new();
+    for _ in 0..50 {
+        let r = r.clone();
+        running.push(tokio::spawn(async move {
+            let issuer = url("https://idp.example/");
+            let discovery = url("https://idp.example/.well-known/openid-configuration");
+            r.fetcher
+                .fetch(
+                    &discovery,
+                    Kind::Discovery,
+                    Start::Unauthenticated { issuer: &issuer },
+                )
+                .await
+        }));
+    }
+    while r.transport.calls().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(100);
+    for task in running {
+        assert_eq!(&*task.await.unwrap().unwrap().body, b"{}");
+    }
+    assert_eq!(r.transport.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_and_keys_with_no_stated_expiry_are_kept_60_seconds() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default()
+        .ok("https://idp.example/jwks", "keys", None)
+        .ok(
+            "https://idp.example/short",
+            "keys",
+            Some(Duration::from_secs(1)),
+        );
+    let r = rig(resolver, transport);
+    for path in ["jwks", "short"] {
+        let u = url(&format!("https://idp.example/{path}"));
+        r.fetcher
+            .fetch(&u, Kind::KeySet, Start::Verified)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        r.fetcher
+            .fetch(&u, Kind::KeySet, Start::Verified)
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        r.fetcher
+            .fetch(&u, Kind::KeySet, Start::Verified)
+            .await
+            .unwrap();
+    }
+    assert_eq!(r.transport.calls().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hundred_refreshes_in_50_seconds_with_no_stated_expiry_fetch_once() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default().ok("https://idp.example/jwks", "keys", None);
+    // A cache that keeps nothing: the interval must hold on its own.
+    let limits = Limits {
+        issuer_floor: Duration::ZERO,
+        ..Limits::default()
+    };
+    let r = rig_full(resolver, transport, Vec::new(), limits);
+    let jwks = url("https://idp.example/jwks");
+    let idp = url("https://idp.example/");
+    let start = Start::Unauthenticated { issuer: &idp };
+    r.fetcher.refresh(&jwks, start).await.unwrap();
+    for _ in 0..100 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let _ = r.fetcher.refresh(&jwks, start).await;
+    }
+    assert_eq!(r.transport.calls().len(), 1);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    r.fetcher.refresh(&jwks, start).await.unwrap();
+    assert_eq!(r.transport.calls().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_request_waits_no_longer_than_max_wait() {
+    let resolver = StubResolver::default().with("slow.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        delay: Some(Duration::from_secs(60)),
+        ..Default::default()
+    }
+    .ok("https://slow.example/card", "late", None);
+    let limits = Limits {
+        timeout: Duration::from_secs(30),
+        max_wait: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let r = rig_full(resolver, transport, Vec::new(), limits);
+    let u = url("https://slow.example/card");
+    let began = tokio::time::Instant::now();
+    assert_eq!(
+        r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+        Err(FetchError::TimedOut(u.clone()))
+    );
+    assert_eq!(began.elapsed(), Duration::from_secs(10));
 }
 
 // ---- The sentences people read ----

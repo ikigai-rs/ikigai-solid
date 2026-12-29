@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use tokio::time::Instant;
 use url::{Host, Url};
 
@@ -56,6 +56,11 @@ pub struct Limits {
     pub issuer_lifetime: Duration,
     /// The shortest time between two fetches of a key set for an unknown `kid`: 1 minute.
     pub refresh_interval: Duration,
+    /// The shortest a discovery document or key set is kept, whatever its answer said: 60
+    /// seconds. An answer with no stated expiry, `no-store` or less is kept this long.
+    pub issuer_floor: Duration,
+    /// The longest a request waits for a fetch another request started: 10 seconds.
+    pub max_wait: Duration,
     /// The most answers and failures kept at once. A full cache keeps nothing new.
     pub max_entries: usize,
 }
@@ -71,6 +76,8 @@ impl Default for Limits {
             profile_lifetime: Duration::from_secs(10 * 60),
             issuer_lifetime: Duration::from_secs(60 * 60),
             refresh_interval: Duration::from_secs(60),
+            issuer_floor: Duration::from_secs(60),
+            max_wait: Duration::from_secs(10),
             max_entries: 4096,
         }
     }
@@ -194,6 +201,9 @@ pub enum FetchError {
     TimedOut(Url),
     /// The connection failed.
     Connection(Url),
+    /// A key set was asked for again sooner than [`Limits::refresh_interval`] after its last
+    /// fetch, and no answer is kept.
+    RefreshedRecently(Url),
 }
 
 impl fmt::Display for FetchError {
@@ -236,6 +246,12 @@ impl fmt::Display for FetchError {
             Self::TooLarge(u) => write!(f, "Fetch failed: {u} answered with more than 256 KiB."),
             Self::TimedOut(u) => write!(f, "Fetch failed: {u} took longer than 5 seconds."),
             Self::Connection(u) => write!(f, "Fetch failed: the connection to {u} failed."),
+            Self::RefreshedRecently(u) => {
+                write!(
+                    f,
+                    "Fetch refused: the key set {u} was fetched less than a minute ago."
+                )
+            }
         }
     }
 }
@@ -245,18 +261,30 @@ impl std::error::Error for FetchError {}
 struct Entry {
     result: Result<Fetched, FetchError>,
     until: Instant,
-    fetched_at: Instant,
 }
+
+type Key = (Kind, String);
+type Outcome = Result<Fetched, FetchError>;
 
 #[derive(Default)]
 struct State {
-    cache: HashMap<(Kind, String), Entry>,
+    cache: HashMap<Key, Entry>,
     failed_issuers: HashMap<String, Instant>,
-    flights: HashMap<String, Arc<AsyncMutex<()>>>,
+    /// The fetch running for each address: everyone asking for it waits for its one result.
+    flights: HashMap<Key, watch::Receiver<Option<Outcome>>>,
+    /// One fetch at a time per issuer for unauthenticated starts.
+    issuer_locks: HashMap<String, Arc<AsyncMutex<()>>>,
+    /// When each key set was last fetched, apart from the cache: the refresh interval runs on it.
+    key_sets_fetched: HashMap<String, Instant>,
 }
 
-/// The outbound fetcher. One per host; share it by reference.
+/// The outbound fetcher. One per host; cloning it shares it.
+#[derive(Clone)]
 pub struct Fetcher {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
     resolver: Arc<dyn Resolver>,
     transport: Arc<dyn Transport>,
     policy: Arc<dyn IssuerPolicy>,
@@ -277,104 +305,114 @@ impl Fetcher {
         limits: Limits,
     ) -> Self {
         Self {
-            resolver,
-            transport,
-            policy,
-            own,
-            unauthenticated: Semaphore::new(limits.unauthenticated_at_once),
-            limits,
-            state: Mutex::new(State::default()),
+            inner: Arc::new(Inner {
+                resolver,
+                transport,
+                policy,
+                own,
+                unauthenticated: Semaphore::new(limits.unauthenticated_at_once),
+                limits,
+                state: Mutex::new(State::default()),
+            }),
         }
     }
 
     /// Fetches `url`, or answers from the cache while the cached answer or failure lasts.
-    pub async fn fetch(
-        &self,
-        url: &Url,
-        kind: Kind,
-        start: Start<'_>,
-    ) -> Result<Fetched, FetchError> {
+    ///
+    /// The fetch runs in a task of its own, so a caller that goes away still leaves its result
+    /// in the cache. It must be called inside a Tokio runtime.
+    pub async fn fetch(&self, url: &Url, kind: Kind, start: Start<'_>) -> Outcome {
         self.get(url, kind, start, false).await
     }
 
     /// Fetches a key set again because a token names a `kid` it lacks: at most once per
-    /// [`Limits::refresh_interval`]; sooner, the cached answer stands.
-    pub async fn refresh(&self, url: &Url, start: Start<'_>) -> Result<Fetched, FetchError> {
+    /// [`Limits::refresh_interval`] since the key set was last fetched; sooner, the cached
+    /// answer stands.
+    pub async fn refresh(&self, url: &Url, start: Start<'_>) -> Outcome {
         self.get(url, Kind::KeySet, start, true).await
     }
 
-    async fn get(
-        &self,
-        url: &Url,
-        kind: Kind,
-        start: Start<'_>,
-        refresh: bool,
-    ) -> Result<Fetched, FetchError> {
-        let flight_key = match start {
+    async fn get(&self, url: &Url, kind: Kind, start: Start<'_>, refresh: bool) -> Outcome {
+        let inner = &self.inner;
+        let issuer = match start {
             Start::Unauthenticated { issuer } => {
                 if kind == Kind::Profile {
                     return Err(FetchError::ProfileBeforeVerified(url.clone()));
                 }
-                if !self.policy.admits(issuer) {
+                if !inner.policy.admits(issuer) {
                     return Err(FetchError::IssuerNotAdmitted(issuer.clone()));
                 }
-                format!("issuer {issuer}")
+                Some(issuer.clone())
             }
-            Start::Verified => format!("url {url}"),
-        };
-        if let Some(found) = self.cached(url, kind, start, refresh) {
-            return found;
-        }
-        // One fetch per issuer (or per address, once verified) at a time; the others wait here
-        // and then find its result in the cache.
-        let flight = self.flight(&flight_key);
-        let guard = flight.lock().await;
-        let outcome = self.fetch_once(url, kind, start, refresh).await;
-        drop(guard);
-        drop(flight);
-        let mut state = self.lock();
-        state.flights.retain(|_, f| Arc::strong_count(f) > 1);
-        outcome
-    }
-
-    async fn fetch_once(
-        &self,
-        url: &Url,
-        kind: Kind,
-        start: Start<'_>,
-        refresh: bool,
-    ) -> Result<Fetched, FetchError> {
-        if let Some(found) = self.cached(url, kind, start, refresh) {
-            return found;
-        }
-        let _permit = match start {
-            Start::Unauthenticated { .. } => Some(
-                self.unauthenticated
-                    .try_acquire()
-                    .map_err(|_| FetchError::Busy)?,
-            ),
             Start::Verified => None,
         };
-        let (result, expires_in) =
-            match tokio::time::timeout(self.limits.timeout, self.follow(url)).await {
-                Ok(Ok((fetched, expires_in))) => (Ok(fetched), expires_in),
-                Ok(Err(e)) => (Err(e), None),
-                Err(_) => (Err(FetchError::TimedOut(url.clone())), None),
-            };
-        self.remember(url, kind, start, &result, expires_in);
-        result
+        let key: Key = (kind, url.to_string());
+        let mut rx = {
+            let now = Instant::now();
+            let mut state = inner.lock();
+            if let Some(found) = inner.cached(&mut state, &key, issuer.as_ref(), refresh, now) {
+                return found;
+            }
+            match state.flights.get(&key) {
+                Some(rx) => rx.clone(),
+                None => {
+                    let (tx, rx) = watch::channel(None);
+                    state.flights.insert(key.clone(), rx.clone());
+                    let inner = self.inner.clone();
+                    let url = url.clone();
+                    tokio::spawn(async move {
+                        let result = inner.run(&url, kind, issuer.as_ref()).await;
+                        inner.lock().flights.remove(&(kind, url.to_string()));
+                        let _ = tx.send(Some(result));
+                    });
+                    rx
+                }
+            }
+        };
+        let wait = async {
+            loop {
+                if let Some(result) = rx.borrow_and_update().clone() {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(FetchError::Connection(url.clone()));
+                }
+            }
+        };
+        tokio::time::timeout(inner.limits.max_wait, wait)
+            .await
+            .unwrap_or_else(|_| Err(FetchError::TimedOut(url.clone())))
     }
+}
 
+impl Inner {
+    /// The cached answer for `key`, if one stands. `None` means fetch.
     fn cached(
         &self,
-        url: &Url,
-        kind: Kind,
-        start: Start<'_>,
+        state: &mut State,
+        key: &Key,
+        issuer: Option<&Url>,
         refresh: bool,
-    ) -> Option<Result<Fetched, FetchError>> {
-        let now = Instant::now();
-        let mut state = self.lock();
-        if let Start::Unauthenticated { issuer } = start {
+        now: Instant,
+    ) -> Option<Outcome> {
+        state.cache.retain(|_, e| e.until > now);
+        let entry = state.cache.get(key).map(|e| e.result.clone());
+        if refresh {
+            let recent = state
+                .key_sets_fetched
+                .get(&key.1)
+                .is_some_and(|at| *at + self.limits.refresh_interval > now);
+            if recent {
+                return Some(entry.unwrap_or_else(|| {
+                    Err(FetchError::RefreshedRecently(
+                        Url::parse(&key.1).expect("a key is a parsed address"),
+                    ))
+                }));
+            }
+        } else if let Some(found) = entry {
+            return Some(found);
+        }
+        if let Some(issuer) = issuer {
             match state.failed_issuers.get(issuer.as_str()) {
                 Some(until) if *until > now => {
                     return Some(Err(FetchError::IssuerFailedRecently(issuer.clone())))
@@ -385,46 +423,98 @@ impl Fetcher {
                 None => {}
             }
         }
-        let key = (kind, url.to_string());
-        let entry = state.cache.get(&key)?;
-        if entry.until <= now {
-            state.cache.remove(&key);
-            return None;
+        None
+    }
+
+    /// The one fetch everyone asking for `url` waits on.
+    async fn run(&self, url: &Url, kind: Kind, issuer: Option<&Url>) -> Outcome {
+        let limits = &self.limits;
+        let mut _issuer_guard = None;
+        let mut _permit = None;
+        if let Some(issuer) = issuer {
+            let lock = self
+                .lock()
+                .issuer_locks
+                .entry(issuer.to_string())
+                .or_default()
+                .clone();
+            let guard = tokio::time::timeout(limits.timeout, lock.lock_owned()).await;
+            let Ok(guard) = guard else {
+                return Err(FetchError::TimedOut(url.clone()));
+            };
+            _issuer_guard = Some(guard);
+            {
+                let state = self.lock();
+                if state
+                    .failed_issuers
+                    .get(issuer.as_str())
+                    .is_some_and(|until| *until > Instant::now())
+                {
+                    return Err(FetchError::IssuerFailedRecently(issuer.clone()));
+                }
+            }
+            _permit = Some(
+                self.unauthenticated
+                    .try_acquire()
+                    .map_err(|_| FetchError::Busy)?,
+            );
         }
-        if refresh && entry.fetched_at + self.limits.refresh_interval <= now {
-            return None;
+        if kind == Kind::KeySet {
+            let mut state = self.lock();
+            let now = Instant::now();
+            if state.key_sets_fetched.len() >= limits.max_entries {
+                let interval = limits.refresh_interval;
+                state.key_sets_fetched.retain(|_, at| *at + interval > now);
+            }
+            if state.key_sets_fetched.len() < limits.max_entries
+                || state.key_sets_fetched.contains_key(url.as_str())
+            {
+                state.key_sets_fetched.insert(url.to_string(), now);
+            }
         }
-        Some(entry.result.clone())
+        let (result, expires_in) =
+            match tokio::time::timeout(limits.timeout, self.follow(url)).await {
+                Ok(Ok((fetched, expires_in))) => (Ok(fetched), expires_in),
+                Ok(Err(e)) => (Err(e), None),
+                Err(_) => (Err(FetchError::TimedOut(url.clone())), None),
+            };
+        self.remember(url, kind, issuer, &result, expires_in);
+        drop(_issuer_guard);
+        self.lock()
+            .issuer_locks
+            .retain(|_, l| Arc::strong_count(l) > 1);
+        result
     }
 
     fn remember(
         &self,
         url: &Url,
         kind: Kind,
-        start: Start<'_>,
-        result: &Result<Fetched, FetchError>,
+        issuer: Option<&Url>,
+        result: &Outcome,
         expires_in: Option<Duration>,
     ) {
         let now = Instant::now();
-        let lifetime = match result {
-            Ok(_) => {
-                let cap = match kind {
-                    Kind::Profile => self.limits.profile_lifetime,
-                    Kind::Discovery | Kind::KeySet => self.limits.issuer_lifetime,
-                };
-                expires_in.unwrap_or(Duration::ZERO).min(cap)
-            }
-            Err(_) => self.limits.failure_lifetime,
+        let limits = &self.limits;
+        let lifetime = match (result, kind) {
+            (Ok(_), Kind::Profile) => expires_in
+                .unwrap_or(Duration::ZERO)
+                .min(limits.profile_lifetime),
+            (Ok(_), Kind::Discovery | Kind::KeySet) => expires_in
+                .unwrap_or(Duration::ZERO)
+                .max(limits.issuer_floor)
+                .min(limits.issuer_lifetime),
+            (Err(_), _) => limits.failure_lifetime,
         };
         let mut state = self.lock();
-        if let (Err(_), Start::Unauthenticated { issuer }) = (result, start) {
-            if state.failed_issuers.len() >= self.limits.max_entries {
+        if let (Err(_), Some(issuer)) = (result, issuer) {
+            if state.failed_issuers.len() >= limits.max_entries {
                 state.failed_issuers.retain(|_, until| *until > now);
             }
-            if state.failed_issuers.len() < self.limits.max_entries {
+            if state.failed_issuers.len() < limits.max_entries {
                 state
                     .failed_issuers
-                    .insert(issuer.to_string(), now + self.limits.failure_lifetime);
+                    .insert(issuer.to_string(), now + limits.failure_lifetime);
             }
         }
         let key = (kind, url.to_string());
@@ -432,9 +522,9 @@ impl Fetcher {
             state.cache.remove(&key);
             return;
         }
-        if state.cache.len() >= self.limits.max_entries && !state.cache.contains_key(&key) {
+        if state.cache.len() >= limits.max_entries && !state.cache.contains_key(&key) {
             state.cache.retain(|_, e| e.until > now);
-            if state.cache.len() >= self.limits.max_entries {
+            if state.cache.len() >= limits.max_entries {
                 return;
             }
         }
@@ -443,7 +533,6 @@ impl Fetcher {
             Entry {
                 result: result.clone(),
                 until: now + lifetime,
-                fetched_at: now,
             },
         );
     }
@@ -521,14 +610,6 @@ impl Fetcher {
                 .map_err(|why| FetchError::NotPublic(url.clone(), why))?;
         }
         Ok(SocketAddr::new(first, port))
-    }
-
-    fn flight(&self, key: &str) -> Arc<AsyncMutex<()>> {
-        self.lock()
-            .flights
-            .entry(key.to_owned())
-            .or_default()
-            .clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
