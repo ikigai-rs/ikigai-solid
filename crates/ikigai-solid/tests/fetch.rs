@@ -916,3 +916,181 @@ fn refusal_sentences_are_plain_words() {
         assert_eq!(why.to_string(), words);
     }
 }
+
+#[tokio::test]
+async fn the_system_resolver_answers_localhost_with_loopback() {
+    let found = ikigai_solid::fetch::SystemResolver
+        .lookup("localhost", 443)
+        .await
+        .unwrap();
+    assert!(!found.is_empty());
+    assert!(found.iter().all(|a| a.is_loopback()), "{found:?}");
+}
+
+/// Both edges of every refused range, and the public address just outside each edge.
+#[test]
+fn both_edges_of_every_refused_range() {
+    use NotPublic::*;
+    let ranges: &[(&str, &str, NotPublic, &[&str])] = &[
+        ("0.0.0.0", "0.255.255.255", Unspecified, &["1.0.0.0"]),
+        (
+            "10.0.0.0",
+            "10.255.255.255",
+            Private,
+            &["9.255.255.255", "11.0.0.0"],
+        ),
+        (
+            "100.64.0.0",
+            "100.127.255.255",
+            SharedAddressSpace,
+            &["100.63.255.255", "100.128.0.0"],
+        ),
+        (
+            "127.0.0.0",
+            "127.255.255.255",
+            Loopback,
+            &["126.255.255.255", "128.0.0.0"],
+        ),
+        (
+            "169.254.0.0",
+            "169.254.255.255",
+            LinkLocal,
+            &["169.253.255.255", "169.255.0.0"],
+        ),
+        (
+            "172.16.0.0",
+            "172.31.255.255",
+            Private,
+            &["172.15.255.255", "172.32.0.0"],
+        ),
+        (
+            "192.0.0.0",
+            "192.0.0.255",
+            Reserved,
+            &["191.255.255.255", "192.0.1.0"],
+        ),
+        (
+            "192.0.2.0",
+            "192.0.2.255",
+            Documentation,
+            &["192.0.1.255", "192.0.3.0"],
+        ),
+        (
+            "192.88.99.0",
+            "192.88.99.255",
+            Reserved,
+            &["192.88.98.255", "192.88.100.0"],
+        ),
+        (
+            "192.168.0.0",
+            "192.168.255.255",
+            Private,
+            &["192.167.255.255", "192.169.0.0"],
+        ),
+        (
+            "198.18.0.0",
+            "198.19.255.255",
+            Benchmarking,
+            &["198.17.255.255", "198.20.0.0"],
+        ),
+        (
+            "198.51.100.0",
+            "198.51.100.255",
+            Documentation,
+            &["198.51.99.255", "198.51.101.0"],
+        ),
+        (
+            "203.0.113.0",
+            "203.0.113.255",
+            Documentation,
+            &["203.0.112.255", "203.0.114.0"],
+        ),
+        (
+            "224.0.0.0",
+            "239.255.255.255",
+            Multicast,
+            &["223.255.255.255"],
+        ),
+        ("240.0.0.0", "255.255.255.254", Reserved, &[]),
+        ("255.255.255.255", "255.255.255.255", Broadcast, &[]),
+        (
+            "ff00::",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Multicast,
+            &[],
+        ),
+        (
+            "fc00::",
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Private,
+            &[],
+        ),
+        (
+            "fe80::",
+            "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            LinkLocal,
+            &[],
+        ),
+        (
+            "fec0::",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Reserved,
+            &[],
+        ),
+        (
+            "4000::",
+            "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Reserved,
+            &[],
+        ),
+        (
+            "::2",
+            "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Reserved,
+            &["2000::"],
+        ),
+        (
+            "2001::",
+            "2001:1:ffff:ffff:ffff:ffff:ffff:ffff",
+            Reserved,
+            &[],
+        ),
+        (
+            "2001:2::",
+            "2001:2:0:ffff:ffff:ffff:ffff:ffff",
+            Benchmarking,
+            &[],
+        ),
+        (
+            "2001:3::",
+            "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Reserved,
+            &["2001:200::"],
+        ),
+        (
+            "2001:db8::",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+            Documentation,
+            &["2001:db7:ffff:ffff:ffff:ffff:ffff:ffff", "2001:db9::"],
+        ),
+        (
+            "2002::",
+            "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Reserved,
+            &["2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "2003::"],
+        ),
+        (
+            "3fff::",
+            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            Documentation,
+            &["3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "3fff:1000::"],
+        ),
+    ];
+    for (low, high, why, public) in ranges {
+        assert_eq!(check(ip(low), &[]), Err(*why), "{low}");
+        assert_eq!(check(ip(high), &[]), Err(*why), "{high}");
+        for p in *public {
+            assert_eq!(check(ip(p), &[]), Ok(()), "{p}");
+        }
+    }
+}

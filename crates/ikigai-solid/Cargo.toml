@@ -24,4 +24,9 @@ tokio = { version = "1.53", features = ["sync", "time", "net", "rt"] }
 url = "2.5.9"
 
 [dev-dependencies]
-tokio = { version = "1.53", features = ["macros", "rt", "rt-multi-thread", "test-util"] }
+# A loopback TLS server for the real transport's tests, with a key made in the test. The ring
+# provider is the one reqwest's rustls-tls uses.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio = { version = "1.53", features = ["macros", "rt", "rt-multi-thread", "test-util", "io-util", "net"] }

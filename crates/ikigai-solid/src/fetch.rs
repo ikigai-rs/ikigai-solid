@@ -638,8 +638,12 @@ impl Resolver for SystemResolver {
 ///
 /// It reports no expiry: no vetted `Cache-Control` reader is in the dependency graph yet, so
 /// an answer fetched through it is not cached (a failure still is, for 60 seconds).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ReqwestTransport;
+#[derive(Clone, Debug, Default)]
+pub struct ReqwestTransport {
+    /// A root the loopback tests trust, made in the test. Never set outside this crate's tests.
+    #[cfg(test)]
+    test_root: Option<Vec<u8>>,
+}
 
 #[async_trait]
 impl Transport for ReqwestTransport {
@@ -655,11 +659,21 @@ impl Transport for ReqwestTransport {
             .https_only(true)
             .timeout(limits.timeout)
             .user_agent("ikigai-solid");
+        #[cfg(test)]
+        if let Some(der) = &self.test_root {
+            builder = builder.add_root_certificate(
+                reqwest::Certificate::from_der(der).map_err(|_| TransportError::Connection)?,
+            );
+        }
+        // A user name or password in the address is never sent.
+        let mut url = url.clone();
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
         if let Some(Host::Domain(name)) = url.host() {
             builder = builder.resolve(name, addr);
         }
         let client = builder.build().map_err(|_| TransportError::Connection)?;
-        let mut response = client.get(url.clone()).send().await.map_err(classify)?;
+        let mut response = client.get(url).send().await.map_err(classify)?;
         if response
             .content_length()
             .is_some_and(|n| n > limits.max_bytes as u64)
@@ -695,3 +709,7 @@ fn classify(e: reqwest::Error) -> TransportError {
         TransportError::Connection
     }
 }
+
+#[cfg(test)]
+#[path = "transport_tests.rs"]
+mod transport_tests;
