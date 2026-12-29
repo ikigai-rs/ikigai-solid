@@ -1,0 +1,793 @@
+//! The outbound fetcher (build item B6a) against a stub resolver and a stub transport.
+//!
+//! The rules pinned here are the Solid host note's, section 3, "Outbound fetches" (ikigai-core
+//! `docs/design/solid-host.md`, accepted 2026-12-29). No Solid document states them: Solid-OIDC
+//! 0.1.0 and Solid Security Considerations 0.1.0 (2024-06-22) were searched for outbound-fetch
+//! and address rules and have none, so no test here quotes one.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use ikigai_solid::address::{check, NotPublic};
+use ikigai_solid::fetch::{
+    Answer, FetchError, Fetcher, IssuerPolicy, Kind, Limits, Resolver, Start, Transport,
+    TransportError,
+};
+use tokio::sync::Semaphore;
+use url::Url;
+
+const PUBLIC: &str = "93.184.215.14";
+const PUBLIC_2: &str = "93.184.215.15";
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+fn url(s: &str) -> Url {
+    Url::parse(s).unwrap()
+}
+
+/// Answers each name with the next of its listed answers, repeating the last.
+#[derive(Default)]
+struct StubResolver {
+    answers: Mutex<HashMap<String, Vec<Vec<IpAddr>>>>,
+    lookups: Mutex<Vec<String>>,
+}
+
+impl StubResolver {
+    fn with(self, host: &str, answers: &[&[&str]]) -> Self {
+        let list = answers
+            .iter()
+            .map(|a| a.iter().map(|s| ip(s)).collect())
+            .collect();
+        self.answers.lock().unwrap().insert(host.to_owned(), list);
+        self
+    }
+    fn lookups(&self) -> Vec<String> {
+        self.lookups.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Resolver for StubResolver {
+    async fn lookup(&self, host: &str, _port: u16) -> Result<Vec<IpAddr>, ()> {
+        self.lookups.lock().unwrap().push(host.to_owned());
+        let mut answers = self.answers.lock().unwrap();
+        let list = answers.get_mut(host).ok_or(())?;
+        if list.len() > 1 {
+            Ok(list.remove(0))
+        } else {
+            Ok(list[0].clone())
+        }
+    }
+}
+
+/// Answers each address with its listed answer and records every address it was told to use.
+#[derive(Default)]
+struct StubTransport {
+    answers: Mutex<HashMap<String, Answer>>,
+    calls: Mutex<Vec<(String, SocketAddr)>>,
+    /// When set, every request waits for a permit first.
+    gate: Option<Arc<Semaphore>>,
+    delay: Option<Duration>,
+}
+
+impl StubTransport {
+    fn ok(self, u: &str, body: &str, expires_in: Option<Duration>) -> Self {
+        let answer = Answer {
+            status: 200,
+            location: None,
+            expires_in,
+            body: body.as_bytes().to_vec(),
+        };
+        self.answers.lock().unwrap().insert(u.to_owned(), answer);
+        self
+    }
+    fn status(self, u: &str, status: u16) -> Self {
+        let answer = Answer {
+            status,
+            location: None,
+            expires_in: None,
+            body: Vec::new(),
+        };
+        self.answers.lock().unwrap().insert(u.to_owned(), answer);
+        self
+    }
+    fn redirect(self, u: &str, to: &str) -> Self {
+        let answer = Answer {
+            status: 302,
+            location: Some(to.to_owned()),
+            expires_in: None,
+            body: Vec::new(),
+        };
+        self.answers.lock().unwrap().insert(u.to_owned(), answer);
+        self
+    }
+    fn calls(&self) -> Vec<(String, SocketAddr)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Transport for StubTransport {
+    async fn get(
+        &self,
+        u: &Url,
+        addr: SocketAddr,
+        _limits: &Limits,
+    ) -> Result<Answer, TransportError> {
+        self.calls.lock().unwrap().push((u.to_string(), addr));
+        if let Some(gate) = &self.gate {
+            let _permit = gate.acquire().await.unwrap();
+        }
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.answers
+            .lock()
+            .unwrap()
+            .get(u.as_str())
+            .cloned()
+            .ok_or(TransportError::Connection)
+    }
+}
+
+/// Admits the issuers listed; allows port 8443 for `alt.example` only.
+struct Policy(Vec<&'static str>);
+
+impl IssuerPolicy for Policy {
+    fn admits(&self, issuer: &Url) -> bool {
+        self.0.contains(&issuer.as_str())
+    }
+    fn allows_port(&self, u: &Url, port: u16) -> bool {
+        port == 443 || (u.host_str() == Some("alt.example") && port == 8443)
+    }
+}
+
+struct Rig {
+    resolver: Arc<StubResolver>,
+    transport: Arc<StubTransport>,
+    fetcher: Fetcher,
+}
+
+fn rig(resolver: StubResolver, transport: StubTransport) -> Rig {
+    rig_with(resolver, transport, Vec::new())
+}
+
+fn rig_with(resolver: StubResolver, transport: StubTransport, own: Vec<IpAddr>) -> Rig {
+    let resolver = Arc::new(resolver);
+    let transport = Arc::new(transport);
+    let policy = Arc::new(Policy(vec![
+        "https://idp.example/",
+        "https://idp2.example/",
+        "https://idp3.example/",
+        "https://idp4.example/",
+        "https://idp5.example/",
+    ]));
+    let fetcher = Fetcher::new(
+        resolver.clone(),
+        transport.clone(),
+        policy,
+        own,
+        Limits::default(),
+    );
+    Rig {
+        resolver,
+        transport,
+        fetcher,
+    }
+}
+
+const DAY: Option<Duration> = Some(Duration::from_secs(86_400));
+
+// ---- Public addresses only, on the resolved address ----
+
+#[test]
+fn each_refused_range_is_refused() {
+    use NotPublic::*;
+    let cases: &[(&str, NotPublic)] = &[
+        ("127.0.0.1", Loopback),
+        ("127.255.255.254", Loopback),
+        ("::1", Loopback),
+        ("10.0.0.1", Private),
+        ("172.16.0.1", Private),
+        ("172.31.255.255", Private),
+        ("192.168.1.1", Private),
+        ("fc00::1", Private),
+        ("fd12:3456::1", Private),
+        ("169.254.169.254", LinkLocal),
+        ("fe80::1", LinkLocal),
+        ("0.0.0.0", Unspecified),
+        ("0.1.2.3", Unspecified),
+        ("::", Unspecified),
+        ("224.0.0.1", Multicast),
+        ("239.255.255.250", Multicast),
+        ("ff02::1", Multicast),
+        ("255.255.255.255", Broadcast),
+        ("100.64.0.1", SharedAddressSpace),
+        ("100.127.255.254", SharedAddressSpace),
+        ("192.0.2.1", Documentation),
+        ("198.51.100.1", Documentation),
+        ("203.0.113.1", Documentation),
+        ("2001:db8::1", Documentation),
+        ("3fff::1", Documentation),
+        ("198.18.0.1", Benchmarking),
+        ("198.19.255.254", Benchmarking),
+        ("2001:2::1", Benchmarking),
+        ("192.0.0.1", Reserved),
+        ("240.0.0.1", Reserved),
+        ("2001::1", Reserved),
+        ("2002:a00:1::1", Reserved),
+        ("100::1", Reserved),
+        ("4000::1", Reserved),
+        // IPv4-mapped, IPv4-compatible and NAT64 forms are judged by the IPv4 address they carry.
+        ("::ffff:127.0.0.1", Loopback),
+        ("::ffff:10.0.0.1", Private),
+        ("::ffff:169.254.169.254", LinkLocal),
+        ("::ffff:100.64.0.1", SharedAddressSpace),
+        ("::127.0.0.1", Loopback),
+        ("::10.0.0.1", Private),
+        ("::192.0.2.1", Documentation),
+        ("64:ff9b::10.0.0.1", Private),
+        ("64:ff9b::7f00:1", Loopback),
+    ];
+    for (address, why) in cases {
+        assert_eq!(check(ip(address), &[]), Err(*why), "{address}");
+    }
+    for public in [
+        PUBLIC,
+        "1.1.1.1",
+        "8.8.8.8",
+        "2606:4700:4700::1111",
+        "::ffff:93.184.215.14",
+        "64:ff9b::808:808",
+    ] {
+        assert_eq!(check(ip(public), &[]), Ok(()), "{public}");
+    }
+}
+
+#[test]
+fn this_hosts_own_address_is_refused_in_any_form() {
+    let own = [ip(PUBLIC), ip("2606:4700:4700::1111")];
+    assert_eq!(check(ip(PUBLIC), &own), Err(NotPublic::OwnAddress));
+    assert_eq!(
+        check(ip("::ffff:93.184.215.14"), &own),
+        Err(NotPublic::OwnAddress)
+    );
+    assert_eq!(
+        check(ip("2606:4700:4700::1111"), &own),
+        Err(NotPublic::OwnAddress)
+    );
+    assert_eq!(check(ip(PUBLIC_2), &own), Ok(()));
+}
+
+#[tokio::test]
+async fn a_name_resolving_to_a_refused_address_is_never_connected_to() {
+    let resolver = StubResolver::default()
+        .with("loop.example", &[&["127.0.0.1"]])
+        .with("meta.example", &[&["169.254.169.254"]])
+        .with("own.example", &[&[PUBLIC_2]]);
+    let r = rig_with(resolver, StubTransport::default(), vec![ip(PUBLIC_2)]);
+    let loop_url = url("https://loop.example/profile");
+    assert_eq!(
+        r.fetcher
+            .fetch(&loop_url, Kind::Profile, Start::Verified)
+            .await,
+        Err(FetchError::NotPublic(loop_url.clone(), NotPublic::Loopback))
+    );
+    let meta = url("https://meta.example/latest");
+    assert_eq!(
+        r.fetcher.fetch(&meta, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotPublic(meta.clone(), NotPublic::LinkLocal))
+    );
+    let own = url("https://own.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&own, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotPublic(own.clone(), NotPublic::OwnAddress))
+    );
+    // An address literal is checked the same way, without a lookup.
+    let literal = url("https://[::ffff:10.0.0.1]/card");
+    assert_eq!(
+        r.fetcher
+            .fetch(&literal, Kind::Profile, Start::Verified)
+            .await,
+        Err(FetchError::NotPublic(literal.clone(), NotPublic::Private))
+    );
+    assert!(r.transport.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_name_resolving_to_one_public_and_one_private_address_is_refused_whole() {
+    for answer in [&[PUBLIC, "10.0.0.7"][..], &["10.0.0.7", PUBLIC][..]] {
+        let resolver = StubResolver::default().with("mixed.example", &[answer]);
+        let transport = StubTransport::default().ok("https://mixed.example/card", "profile", DAY);
+        let r = rig(resolver, transport);
+        let u = url("https://mixed.example/card");
+        assert_eq!(
+            r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+            Err(FetchError::NotPublic(u.clone(), NotPublic::Private))
+        );
+        assert!(r.transport.calls().is_empty(), "connected for {answer:?}");
+    }
+}
+
+// ---- Connect to the address that was checked ----
+
+#[tokio::test(start_paused = true)]
+async fn a_dns_answer_that_changes_between_two_lookups_cannot_move_the_request() {
+    let resolver = StubResolver::default().with("flip.example", &[&[PUBLIC], &["127.0.0.1"]]);
+    let transport = StubTransport::default().ok("https://flip.example/card", "profile", None);
+    let r = rig(resolver, transport);
+    let u = url("https://flip.example/card");
+    // The first lookup answers a public address: the fetch connects to exactly that address, and
+    // the name is looked up once, so no second answer can reach the connection.
+    let fetched = r
+        .fetcher
+        .fetch(&u, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(&*fetched.body, b"profile");
+    assert_eq!(
+        r.transport.calls(),
+        vec![(u.to_string(), SocketAddr::new(ip(PUBLIC), 443))]
+    );
+    assert_eq!(r.resolver.lookups(), vec!["flip.example"]);
+    // The next fetch looks the name up again, gets loopback, and is refused before connecting.
+    assert_eq!(
+        r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotPublic(u.clone(), NotPublic::Loopback))
+    );
+    assert_eq!(r.transport.calls().len(), 1);
+}
+
+// ---- Redirects, rechecked ----
+
+#[tokio::test]
+async fn a_redirect_to_a_private_address_is_refused() {
+    let resolver = StubResolver::default()
+        .with("pub.example", &[&[PUBLIC]])
+        .with("internal.example", &[&["192.168.0.10"]]);
+    let transport = StubTransport::default()
+        .redirect("https://pub.example/card", "https://internal.example/card")
+        .redirect("https://pub.example/literal", "https://127.0.0.1/admin")
+        .ok("https://internal.example/card", "secret", DAY);
+    let r = rig(resolver, transport);
+    let u = url("https://pub.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotPublic(
+            url("https://internal.example/card"),
+            NotPublic::Private
+        ))
+    );
+    let u = url("https://pub.example/literal");
+    assert_eq!(
+        r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotPublic(
+            url("https://127.0.0.1/admin"),
+            NotPublic::Loopback
+        ))
+    );
+    let connected: Vec<String> = r.transport.calls().into_iter().map(|(u, _)| u).collect();
+    assert_eq!(
+        connected,
+        vec!["https://pub.example/card", "https://pub.example/literal"]
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_is_rechecked_for_https_and_counted() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default()
+        .redirect("https://pub.example/plain", "http://pub.example/card")
+        .redirect("https://pub.example/1", "/2")
+        .redirect("https://pub.example/2", "/3")
+        .redirect("https://pub.example/3", "/4")
+        .ok("https://pub.example/4", "three redirects", DAY)
+        .redirect("https://pub.example/0", "/1");
+    let r = rig(resolver, transport);
+    let plain = url("https://pub.example/plain");
+    assert_eq!(
+        r.fetcher
+            .fetch(&plain, Kind::Profile, Start::Verified)
+            .await,
+        Err(FetchError::NotHttps(url("http://pub.example/card")))
+    );
+    let three = r
+        .fetcher
+        .fetch(
+            &url("https://pub.example/1"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
+    assert_eq!(three.url, url("https://pub.example/4"));
+    let four = url("https://pub.example/0");
+    assert_eq!(
+        r.fetcher.fetch(&four, Kind::Profile, Start::Verified).await,
+        Err(FetchError::TooManyRedirects(four.clone()))
+    );
+}
+
+// ---- Only https, port 443, size and time ----
+
+#[tokio::test]
+async fn only_https_on_443_unless_the_policy_names_the_port() {
+    let resolver = StubResolver::default()
+        .with("pub.example", &[&[PUBLIC]])
+        .with("alt.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default().ok("https://alt.example:8443/card", "alt", DAY);
+    let r = rig(resolver, transport);
+    let http = url("http://pub.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&http, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotHttps(http.clone()))
+    );
+    let port = url("https://pub.example:8443/card");
+    assert_eq!(
+        r.fetcher.fetch(&port, Kind::Profile, Start::Verified).await,
+        Err(FetchError::PortNotAllowed(port.clone()))
+    );
+    let alt = url("https://alt.example:8443/card");
+    r.fetcher
+        .fetch(&alt, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.transport.calls(),
+        vec![(alt.to_string(), SocketAddr::new(ip(PUBLIC), 8443))]
+    );
+}
+
+#[tokio::test]
+async fn an_answer_over_256_kib_is_refused() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let big = "x".repeat(256 * 1024 + 1);
+    let exact = "x".repeat(256 * 1024);
+    let transport = StubTransport::default()
+        .ok("https://pub.example/big", &big, DAY)
+        .ok("https://pub.example/exact", &exact, DAY);
+    let r = rig(resolver, transport);
+    let u = url("https://pub.example/big");
+    assert_eq!(
+        r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+        Err(FetchError::TooLarge(u.clone()))
+    );
+    let u = url("https://pub.example/exact");
+    assert_eq!(
+        r.fetcher
+            .fetch(&u, Kind::Profile, Start::Verified)
+            .await
+            .unwrap()
+            .body
+            .len(),
+        256 * 1024
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_taking_over_5_seconds_is_refused() {
+    let resolver = StubResolver::default().with("slow.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        delay: Some(Duration::from_secs(6)),
+        ..Default::default()
+    }
+    .ok("https://slow.example/card", "late", DAY);
+    let r = rig(resolver, transport);
+    let u = url("https://slow.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+        Err(FetchError::TimedOut(u.clone()))
+    );
+}
+
+// ---- Unauthenticated starts ----
+
+#[tokio::test]
+async fn before_a_token_verifies_only_an_admitted_issuers_discovery_and_keys_are_fetched() {
+    let resolver = StubResolver::default()
+        .with("idp.example", &[&[PUBLIC]])
+        .with("evil.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default()
+        .ok(
+            "https://idp.example/.well-known/openid-configuration",
+            "{}",
+            DAY,
+        )
+        .ok("https://idp.example/card", "profile", DAY);
+    let r = rig(resolver, transport);
+    let idp = url("https://idp.example/");
+    let start = Start::Unauthenticated { issuer: &idp };
+    let profile = url("https://idp.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&profile, Kind::Profile, start).await,
+        Err(FetchError::ProfileBeforeVerified(profile.clone()))
+    );
+    let evil = url("https://evil.example/");
+    let discovery = url("https://evil.example/.well-known/openid-configuration");
+    assert_eq!(
+        r.fetcher
+            .fetch(
+                &discovery,
+                Kind::Discovery,
+                Start::Unauthenticated { issuer: &evil }
+            )
+            .await,
+        Err(FetchError::IssuerNotAdmitted(evil.clone()))
+    );
+    assert!(
+        r.resolver.lookups().is_empty(),
+        "a refused issuer caused a lookup"
+    );
+    let discovery = url("https://idp.example/.well-known/openid-configuration");
+    r.fetcher
+        .fetch(&discovery, Kind::Discovery, start)
+        .await
+        .unwrap();
+    // Once the token has verified, the profile is fetched.
+    r.fetcher
+        .fetch(&profile, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn at_most_four_unauthenticated_fetches_at_once_and_one_per_issuer() {
+    let issuers = [
+        "idp.example",
+        "idp2.example",
+        "idp3.example",
+        "idp4.example",
+        "idp5.example",
+    ];
+    let mut resolver = StubResolver::default();
+    let mut transport = StubTransport {
+        gate: Some(Arc::new(Semaphore::new(0))),
+        ..Default::default()
+    };
+    for host in issuers {
+        resolver = resolver.with(host, &[&[PUBLIC]]);
+        transport = transport.ok(&format!("https://{host}/jwks"), "{\"keys\":[]}", DAY);
+    }
+    let gate = transport.gate.clone().unwrap();
+    let r = Arc::new(rig(resolver, transport));
+    let mut running = Vec::new();
+    // Four issuers, and a second request for the first issuer, which waits on the first.
+    for host in issuers[..4].iter().chain(&issuers[..1]) {
+        let r = r.clone();
+        let host = host.to_string();
+        running.push(tokio::spawn(async move {
+            let issuer = url(&format!("https://{host}/"));
+            let jwks = url(&format!("https://{host}/jwks"));
+            r.fetcher
+                .fetch(
+                    &jwks,
+                    Kind::KeySet,
+                    Start::Unauthenticated { issuer: &issuer },
+                )
+                .await
+        }));
+    }
+    while r.transport.calls().len() < 4 {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let issuer = url("https://idp5.example/");
+    let jwks = url("https://idp5.example/jwks");
+    assert_eq!(
+        r.fetcher
+            .fetch(
+                &jwks,
+                Kind::KeySet,
+                Start::Unauthenticated { issuer: &issuer }
+            )
+            .await,
+        Err(FetchError::Busy)
+    );
+    gate.add_permits(100);
+    for task in running {
+        task.await.unwrap().unwrap();
+    }
+    // Five requests, four fetches: the first issuer was fetched once, its second request
+    // answered from the first's result.
+    assert_eq!(r.transport.calls().len(), 4);
+    // With the slots free again, the fifth issuer is fetched.
+    r.fetcher
+        .fetch(
+            &jwks,
+            Kind::KeySet,
+            Start::Unauthenticated { issuer: &issuer },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_issuer_is_refused_for_60_seconds() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default()
+        .status("https://idp.example/.well-known/openid-configuration", 500);
+    let r = rig(resolver, transport);
+    let idp = url("https://idp.example/");
+    let start = Start::Unauthenticated { issuer: &idp };
+    let discovery = url("https://idp.example/.well-known/openid-configuration");
+    let jwks = url("https://idp.example/jwks");
+    assert_eq!(
+        r.fetcher.fetch(&discovery, Kind::Discovery, start).await,
+        Err(FetchError::Status(discovery.clone(), 500))
+    );
+    tokio::time::advance(Duration::from_secs(59)).await;
+    // Any fetch for that issuer, not only the address that failed.
+    assert_eq!(
+        r.fetcher.fetch(&jwks, Kind::KeySet, start).await,
+        Err(FetchError::IssuerFailedRecently(idp.clone()))
+    );
+    assert_eq!(r.transport.calls().len(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        r.fetcher.fetch(&discovery, Kind::Discovery, start).await,
+        Err(FetchError::Status(discovery.clone(), 500))
+    );
+    assert_eq!(r.transport.calls().len(), 2);
+}
+
+// ---- Capped cache lifetimes ----
+
+#[tokio::test(start_paused = true)]
+async fn a_profile_is_kept_at_most_10_minutes_and_keys_at_most_an_hour() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default()
+        .ok("https://pub.example/card", "profile", DAY)
+        .ok("https://pub.example/jwks", "keys", DAY)
+        .ok(
+            "https://pub.example/short",
+            "short",
+            Some(Duration::from_secs(30)),
+        )
+        .ok("https://pub.example/none", "none", None);
+    let r = rig(resolver, transport);
+    let card = url("https://pub.example/card");
+    let jwks = url("https://pub.example/jwks");
+    let short = url("https://pub.example/short");
+    let none = url("https://pub.example/none");
+    for u in [&card, &jwks, &short, &none, &none] {
+        let kind = if *u == jwks {
+            Kind::KeySet
+        } else {
+            Kind::Profile
+        };
+        r.fetcher.fetch(u, kind, Start::Verified).await.unwrap();
+    }
+    // An answer that states no expiry is not kept.
+    assert_eq!(r.transport.calls().len(), 5);
+    let count = |u: &Url| {
+        r.transport
+            .calls()
+            .iter()
+            .filter(|(c, _)| c == u.as_str())
+            .count()
+    };
+    tokio::time::advance(Duration::from_secs(30)).await;
+    r.fetcher
+        .fetch(&short, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(count(&short), 2, "kept past its own expiry");
+    tokio::time::advance(Duration::from_secs(10 * 60 - 31)).await;
+    r.fetcher
+        .fetch(&card, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(count(&card), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    r.fetcher
+        .fetch(&card, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(count(&card), 2, "profile kept past 10 minutes");
+    tokio::time::advance(Duration::from_secs(50 * 60 - 1)).await;
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(count(&jwks), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(count(&jwks), 2, "key set kept past an hour");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failure_is_kept_60_seconds() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default().status("https://pub.example/card", 404);
+    let r = rig(resolver, transport);
+    let u = url("https://pub.example/card");
+    for _ in 0..2 {
+        assert_eq!(
+            r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await,
+            Err(FetchError::Status(u.clone(), 404))
+        );
+    }
+    assert_eq!(r.transport.calls().len(), 1);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    r.fetcher
+        .fetch(&u, Kind::Profile, Start::Verified)
+        .await
+        .unwrap_err();
+    assert_eq!(r.transport.calls().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_kid_refetches_the_key_set_at_most_once_a_minute() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default().ok("https://idp.example/jwks", "keys", DAY);
+    let r = rig(resolver, transport);
+    let jwks = url("https://idp.example/jwks");
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    r.fetcher.refresh(&jwks, Start::Verified).await.unwrap();
+    assert_eq!(r.transport.calls().len(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    r.fetcher.refresh(&jwks, Start::Verified).await.unwrap();
+    assert_eq!(r.transport.calls().len(), 2);
+    r.fetcher.refresh(&jwks, Start::Verified).await.unwrap();
+    assert_eq!(r.transport.calls().len(), 2);
+}
+
+// ---- The sentences people read ----
+
+#[test]
+fn refusal_sentences_are_plain_words() {
+    let u = url("https://idp.example/card");
+    let cases = [
+        (FetchError::NotHttps(url("http://idp.example/card")), "Fetch refused: http://idp.example/card is not an https address."),
+        (FetchError::PortNotAllowed(url("https://idp.example:8443/")), "Fetch refused: https://idp.example:8443/ uses a port other than 443 that the issuer policy does not allow."),
+        (FetchError::NotResolved(u.clone()), "Fetch failed: the host name of https://idp.example/card did not resolve to any address."),
+        (FetchError::NotPublic(u.clone(), NotPublic::Private), "Fetch refused: the host name of https://idp.example/card resolves to a private address, and only public addresses are fetched."),
+        (FetchError::NotPublic(u.clone(), NotPublic::OwnAddress), "Fetch refused: the host name of https://idp.example/card resolves to this host's own address, and only public addresses are fetched."),
+        (FetchError::TooManyRedirects(u.clone()), "Fetch refused: https://idp.example/card redirected more than 3 times."),
+        (FetchError::BadRedirect(u.clone()), "Fetch failed: https://idp.example/card redirected without a usable Location."),
+        (FetchError::ProfileBeforeVerified(u.clone()), "Fetch refused: the profile https://idp.example/card is read only after the token's signature has verified."),
+        (FetchError::IssuerNotAdmitted(url("https://idp.example/")), "Fetch refused: the issuer https://idp.example/ is not one this host trusts."),
+        (FetchError::IssuerFailedRecently(url("https://idp.example/")), "Fetch refused: the issuer https://idp.example/ failed in the last minute; try again later."),
+        (FetchError::Busy, "Fetch refused: too many sign-ins are being checked at once; try again shortly."),
+        (FetchError::Status(u.clone(), 500), "Fetch failed: https://idp.example/card answered with status 500."),
+        (FetchError::TooLarge(u.clone()), "Fetch failed: https://idp.example/card answered with more than 256 KiB."),
+        (FetchError::TimedOut(u.clone()), "Fetch failed: https://idp.example/card took longer than 5 seconds."),
+        (FetchError::Connection(u.clone()), "Fetch failed: the connection to https://idp.example/card failed."),
+    ];
+    for (error, sentence) in cases {
+        assert_eq!(error.to_string(), sentence);
+    }
+    let reasons = [
+        (NotPublic::Loopback, "a loopback address"),
+        (NotPublic::Private, "a private address"),
+        (NotPublic::LinkLocal, "a link-local address"),
+        (NotPublic::Unspecified, "an unspecified address"),
+        (NotPublic::Multicast, "a multicast address"),
+        (NotPublic::Broadcast, "the broadcast address"),
+        (
+            NotPublic::SharedAddressSpace,
+            "a shared address space address",
+        ),
+        (NotPublic::Documentation, "a documentation address"),
+        (NotPublic::Benchmarking, "a benchmarking address"),
+        (NotPublic::Reserved, "a reserved address"),
+        (NotPublic::OwnAddress, "this host's own address"),
+    ];
+    for (why, words) in reasons {
+        assert_eq!(why.to_string(), words);
+    }
+}

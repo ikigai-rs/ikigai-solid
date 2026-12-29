@@ -5,3 +5,6 @@
 //! asks, and hand an HTTP front what the Solid Protocol says to send. The proposed design is
 //! <https://github.com/ikigai-rs/ikigai-core/pull/458>.
 #![forbid(unsafe_code)]
+
+pub mod address;
+pub mod fetch;

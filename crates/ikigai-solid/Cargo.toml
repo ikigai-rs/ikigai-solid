@@ -13,3 +13,15 @@ categories = ["web-programming"]
 publish = false
 
 [dependencies]
+# The fetcher's resolver and transport seams. 0.1.92 is the version in ikigai-cli's graph.
+async-trait = "0.1.92"
+# The outbound fetcher's HTTP client (no HTTP parser is written here). 0.12.28 is the version in
+# ikigai-cli's graph. Default features off: rustls, no cookies, no system proxy lookup.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "http2"] }
+# Limits, timeouts and the system resolver; 1.53 is ikigai-cli's line.
+tokio = { version = "1.53", features = ["sync", "time", "net", "rt"] }
+# Addresses and redirect targets, parsed by the vetted crate. 2.5.9 is in ikigai-cli's graph.
+url = "2.5.9"
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["macros", "rt", "rt-multi-thread", "test-util"] }
