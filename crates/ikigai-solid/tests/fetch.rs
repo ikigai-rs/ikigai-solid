@@ -2314,7 +2314,9 @@ async fn a_full_cache_keeps_a_60_second_key_set_over_10_minute_profiles() {
     // The key set lapses first, yet a full cache drops profiles before it.
     let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
     let body = "x".repeat(1000);
-    let mut transport = StubTransport::default().ok("https://pub.example/jwks", &body, None);
+    let mut transport = StubTransport::default()
+        .ok("https://pub.example/jwks", &body, None)
+        .ok("https://pub.example/jwks2", &body, None);
     for i in 0..20 {
         transport = transport.ok(&format!("https://pub.example/{i}"), &body, DAY);
     }
@@ -2335,6 +2337,15 @@ async fn a_full_cache_keeps_a_60_second_key_set_over_10_minute_profiles() {
             .await
             .unwrap();
     }
+    // A second key set, into the full cache, makes its room from profiles too.
+    r.fetcher
+        .fetch(
+            &url("https://pub.example/jwks2"),
+            Kind::KeySet,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
     r.fetcher
         .fetch(&jwks, Kind::KeySet, Start::Verified)
         .await

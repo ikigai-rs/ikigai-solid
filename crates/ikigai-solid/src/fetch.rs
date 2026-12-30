@@ -1170,3 +1170,7 @@ fn classify(e: reqwest::Error) -> TransportError {
 #[cfg(test)]
 #[path = "transport_tests.rs"]
 mod transport_tests;
+
+#[cfg(test)]
+#[path = "places_tests.rs"]
+mod places_tests;
