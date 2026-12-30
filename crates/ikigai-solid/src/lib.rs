@@ -1,10 +1,13 @@
 //! Pure name mapping for Solid documents and access control lists (ACLs).
 //! Mapping a name neither checks existence nor grants access.
 //!
+//! [`document`] serves a pod's RDF documents, one store per pod.
+//!
 //! [`fetch`] reads profiles, issuer discovery and key sets from public addresses only.
 #![forbid(unsafe_code)]
 
 pub mod address;
+pub mod document;
 pub mod fetch;
 
 use oxiri::{Iri, IriRef};

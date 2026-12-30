@@ -20,7 +20,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-solid/security/advisories/new), for anything security-sensitive |
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
-| Last reviewed | 2026-12-29 |
+| Last reviewed | 2026-12-30 |
 | Next review | when the host first serves the fetcher's public sentence (build item B6), or when a face, a description or another configuration error arrives |
 
 ## Commitment
@@ -77,6 +77,69 @@ DNS and certificate setup are outside the library.
   The numbers are read from the fetcher's `Limits`. Every sentence is pinned exactly by the same
   test. `FetchError`'s `Debug` form carries the same detail, so it is for the log too.
 
+- **The document mount's answers** (`ikigai_solid::document`). The kernel puts the kind of
+  answer first ("denied:", "not found:", "conflict:", "unsupported:", "over budget:",
+  "unavailable:", "invalid argument `name`:"), and the mount's sentence names what it is about.
+  Each is pinned exactly by `document_sentences_are_plain_words` in
+  `crates/ikigai-solid/tests/document.rs` unless another test is named beside it. The parser's
+  own detail after "the body is not valid RDF:" and after "cannot be served as
+  application/ld+json:", and the store's detail after "the pod's store failed:", are not pinned:
+  - `created {name}`, `replaced {name}`, `deleted {name}`
+  - `{name} needs read access, which this request does not have` and the same with `write` (the
+    same words whether the document exists or not). The same sentence with `append` is written
+    but cannot be reached yet: until access lists are read (ledger #5430), a document and its
+    container have one governing region, and Write there includes Append. It will be pinned when
+    #5430 makes it reachable.
+  - `{name} names no document this server serves`
+  - `{name} does not exist` (a read and a delete)
+  - `{name} is a container, and containers are not served yet (ledger #5429)`
+  - `not acceptable: {type} is not served; a document is served as text/turtle or
+    application/ld+json`
+  - `unsupported: a document is written as text/turtle or application/ld+json, not {type}`
+  - `missing: say the body's type, text/turtle or application/ld+json`
+  - `unreadable: the body is not valid RDF: {the parser's detail}` (the start is pinned)
+  - `unreadable: the body is not valid JSON: {serde_json's detail}` (the start is pinned), for a
+    JSON-LD body that is refused before the parser sees it
+  - `unsupported: a document holds one graph, and this body names another`
+  - `unsupported: this body cannot be served as application/ld+json: {the writer's detail}` (the
+    start is pinned)
+  - `a document may hold at most 16777216 bytes, and this body has at least {size}; nothing was
+    written`
+  - `a JSON-LD document's contexts may define at most 768 terms, and this body defines {count};
+    nothing was written`
+  - `a document may take at most 67108864 bytes once read, and this body takes more; nothing was
+    written`
+  - `a document's declarations may hold at most 67108864 bytes once resolved, and this body's
+    {count} declarations of {bytes} address bytes could hold more; nothing was written` (the
+    start and the end are pinned)
+  - `malformed: {why}; send * or a list of quoted entity tags`, where `{why}` is one of "* stands
+    alone, never in a list", "an entity tag is quoted", "an entity tag holds a character it may
+    not", "an entity tag is not closed", "entity tags are separated by commas", "the list holds
+    no entity tag"
+  - `{name} has changed or does not exist, so the If-Match condition failed; nothing was
+    written`
+  - `{name} matches the If-None-Match condition; nothing was written`
+  - `a document answers Source, Sink and Delete, not {verb}` (the verb as the kernel names it,
+    such as `Exists`)
+  - `all {count} open pod stores are in use; try again shortly`, pinned by
+    `a_full_set_of_stores_in_use_is_refused_in_plain_words` in `src/document.rs`
+  - `the pod's store could not be opened; try again later, and tell the operator if it lasts`
+    (`document::STORE_DID_NOT_OPEN`), pinned by
+    `a_store_that_does_not_open_gives_a_fixed_sentence_without_the_path`; the detail goes to the
+    host's log
+  - `too long: the pod {pod} needs a directory name of {size} bytes, and a file system allows at
+    most 255; the operator must give it a shorter key`, pinned by
+    `every_pod_has_a_directory_of_its_own_on_every_file_system`
+  - `the pod's store failed: {the store's detail}` (not pinned)
+  - for the operator, at start: `the document root {path} is not an existing directory`, pinned
+    by `a_root_that_is_not_an_existing_directory_is_refused_at_start`
+
+  A read without any read scope is refused by the kernel before the mount sees it, in the
+  kernel's own words ("capability does not grant `urn:cap:solid:read:*` …"); those belong to
+  ikigai-core.
+  The endpoint's description (its title and summaries) is help a client may show. The
+  sentences name a document by its `urn:solid:` name. The door will put the address in its place.
+
 Still to come, each listed here with its form and its test when it arrives:
 
 - the sentences that refuse (an access rule it will not store, a sign-in it does not accept, a
@@ -108,9 +171,9 @@ and not yet served. None has been reviewed with a screen reader.
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
-| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`, run by `cargo test` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; run by `cargo test` |
 | Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
-| Text faces read by a screen reader | Blocked | no face exists yet; no screen-reader session has been run |
+| Text faces read by a screen reader | Blocked | the document mount serves Turtle and JSON-LD faces, which are data for apps rather than text for people; no human-readable face exists yet, and no screen-reader session has been run |
 
 ## Known limitations
 
@@ -152,6 +215,9 @@ output people read.
   or password is refused with the existing sentence, without repeating them.
 - 2026-12-30: the sentence for a fetch that found no place among those running, which does not
   blame the address it never asked.
+- 2026-12-30: the document mount's answers and refusals (build item B2, part 1).
+- 2026-12-30: two refusals of the document mount's third round: a JSON-LD body that is not valid
+  JSON, and declarations that could hold more than 64 MiB.
 
 ## References
 

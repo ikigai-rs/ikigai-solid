@@ -5,6 +5,35 @@ the release that carries it.
 
 ## Unreleased
 
+- A pod's RDF documents (`ikigai_solid::document`, build item B2, part 1): `Source`, `Sink` and
+  `Delete` on `urn:solid:document:pod:{pod}:path:{path}`, one named graph per document and one
+  ikigai-store store per pod in `{root}/{pod}`, opened on demand and closed when idle, at most 64
+  open by default (`Limits`). Turtle (the default) and JSON-LD faces and bodies; a body over 16
+  MiB or JSON-LD nested past 64 is refused before parsing, and a remote JSON-LD context is never
+  fetched. The scopes are `urn:cap:solid:{mode}:inherited:{container}`, governed by the pod's
+  root container until access lists arrive. `if-match` and `if-none-match` are checked in the
+  same store update as the write. The last write time is kept for `Last-Modified`
+  (`Documents::last_modified`). A container is refused for now. Its sentences are listed in
+  `ACCESSIBILITY.md`. New dependencies: ikigai-core, ikigai-store (RocksDB), ikigai-rdf,
+  ikigai-jsonld, oxrdf, oxrdfio.
+- The document mount's third round (bounds): a JSON-LD body that serde_json cannot read (text
+  after it, a number out of range) is refused as unreadable before the parser sees it; context
+  terms are counted as the body is read, so a repeated `@context`, a repeated term, a repeated
+  member and a key written with escapes all count; a body whose declarations (Turtle prefixes
+  and bases, JSON-LD context terms) times the bytes of their addresses pass 64 MiB is refused
+  before the parse (`document::MAX_DECLARED_BYTES`); a read no longer parses `if-match` and
+  `if-none-match`, so a malformed one does not refuse it. New dependency: serde.
+- The document mount's second round (bounds): a JSON-LD body whose contexts define more than 768
+  terms in total is refused before the parse (a chain of terms overflowed the parser's stack); a
+  body that takes more than 64 MiB once read (term bytes plus 192 per triple) is refused while it
+  is read; blank nodes keep their stored labels when served, so reads stay fast and two reads give
+  one `ETag`; `if-none-match` compares weakly and a malformed condition is refused; a condition
+  that lists tags also needs `read`; a body with no JSON-LD face is refused; each pod's directory
+  is `document::pod_directory(pod)`, which percent-encodes every byte outside `a-z0-9-_.`
+  (`Alice` is `%41lice`), and a name over 255 bytes is refused; `Documents::new` and
+  `with_limits` return a `Result` and refuse a root that is not an existing directory; a store
+  that does not open gives the caller a fixed sentence and logs the detail through `tracing`;
+  media types are compared without regard to case. New dependencies: serde_json, tracing.
 - The outbound fetcher's fourth round: a verified fetch that ran out of time waiting for a place
   fails with the new `FetchError::NoPlace`, which is not kept, so the next request for that
   address is fetched instead of refused for 60 seconds, and the operator's sentence no longer
