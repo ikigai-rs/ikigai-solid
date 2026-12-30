@@ -272,8 +272,10 @@ struct PodStore {
     writer: SharedWriter,
     /// The pod's content store, `{pod's directory}/content`.
     content: PathBuf,
-    /// Held across every change to the content store and the store update that goes with it,
-    /// and while a reader opens a file, so bytes are never removed while a record names them.
+    /// Held across every change to the content store and the store update that goes with it, so
+    /// bytes are never removed while a record names them. A reader takes it only to read again
+    /// what changed under its first read: a write may hold it for seconds, and a reader waiting
+    /// here holds a thread that every other pod's requests need.
     lock: Mutex<()>,
 }
 
@@ -288,12 +290,26 @@ impl PodStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Remove `hex`'s bytes unless a record still names them. Called with the lock held.
-    fn collect(&self, hex: &str) -> Result<()> {
-        if !named(self.handle(), hex)? {
-            file::remove(&self.content, hex);
+    /// Remove `hex`'s bytes unless a record still names them. Called with the lock held, after
+    /// the update that made them unused was committed or refused. A failure is logged and not
+    /// answered, since that outcome stands: the bytes stay, and the next opening removes them.
+    fn collect(&self, hex: &str) {
+        match named(self.handle(), hex) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, "a pod's unused file was kept: its records did not read");
+                return;
+            }
         }
-        Ok(())
+        // The store does not wait for the disk when it commits, and a removal here does.
+        // Without this, a power cut could keep the removal and lose the update, and the old
+        // record would name bytes that are gone.
+        if let Err(error) = self.handle().flush() {
+            tracing::error!(%error, "a pod's unused file was kept: its store did not flush");
+            return;
+        }
+        file::remove(&self.content, hex);
     }
 }
 
@@ -415,7 +431,7 @@ impl Documents {
         // A store in the pod's directory itself is one written before stored files, when the
         // store was the whole directory. Opening a new one beside it would make the pod look
         // empty, so it is refused until the operator moves it into `store/`.
-        if directory.join("CURRENT").is_file() && !file::store_directory(&directory).exists() {
+        if directory.join("CURRENT").is_file() {
             return Err(did_not_open(&format!(
                 "{} holds a store in the layout before stored files; move its files into \
                  store/ inside it (see the upgrade notes)",
@@ -748,9 +764,40 @@ fn serves(stored: &str, requested: &str) -> bool {
         || media_types_agree(stored, requested)
 }
 
+/// RDF types this server does not read. A body in one of them is refused, not kept as a file:
+/// it would never be served as Turtle or JSON-LD, which Solid Protocol 0.11.0, section 5.5,
+/// requires of an RDF document.
+const OTHER_RDF: [&str; 5] = [
+    "application/n-quads",
+    "application/n-triples",
+    "application/rdf+xml",
+    "application/trig",
+    "text/n3",
+];
+
+fn unsupported_rdf(media: &str) -> Error {
+    Error::InvalidArgument {
+        name: ARG_CONTENT_TYPE.to_string(),
+        detail: format!("unsupported: a document is written as {TURTLE} or {JSON_LD}, not {media}"),
+    }
+}
+
+/// The most bytes a stored file's media type may take, its parameters included.
+const MAX_MEDIA_TYPE_BYTES: usize = 255;
+
 /// Check the media type a stored file is written with, by the vetted parser. A wildcard is not
 /// a type a file can be served as.
 fn file_media_type(content_type: &str) -> Result<String> {
+    if content_type.len() > MAX_MEDIA_TYPE_BYTES {
+        return Err(Error::InvalidArgument {
+            name: ARG_CONTENT_TYPE.to_string(),
+            detail: format!(
+                "too long: a file's media type may take at most {MAX_MEDIA_TYPE_BYTES} bytes, \
+                 and this one takes {}",
+                content_type.len()
+            ),
+        });
+    }
     let refused = || Error::InvalidArgument {
         name: ARG_CONTENT_TYPE.to_string(),
         detail: format!(
@@ -771,14 +818,7 @@ fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
     let format = match media_base(content_type).as_str() {
         TURTLE => RdfFormat::Turtle,
         JSON_LD => RdfFormat::from_media_type(JSON_LD).expect("ld+json is a known media type"),
-        other => {
-            return Err(Error::InvalidArgument {
-                name: ARG_CONTENT_TYPE.to_string(),
-                detail: format!(
-                    "unsupported: a document is written as {TURTLE} or {JSON_LD}, not {other}"
-                ),
-            })
-        }
+        other => return Err(unsupported_rdf(other)),
     };
     if format == RdfFormat::Turtle {
         ikigai_rdf::check_turtle_nesting(&String::from_utf8_lossy(body), ARG_CONTENT)?;
@@ -1431,17 +1471,41 @@ impl DocumentEndpoint {
     async fn source(&self, inv: &Invocation<'_>, target: &Target) -> Result<Representation<Body>> {
         let requested = inv.optional_str(ARG_AS)?;
         let pod = self.0.pod(&target.pod)?;
-        // The file is opened under the lock, so its bytes cannot be removed between reading
-        // the record and opening them; once open, they are served whole.
-        let guard = pod.lock();
-        let kind = kind(pod.handle(), &target.graph)?
+        // No lock is taken at first: a write holds it for as long as its update takes, and a
+        // reader waiting for it would hold a thread every other pod needs. A document that
+        // changed under the read (an RDF document found empty, a file's bytes gone) is read
+        // again under the lock, where neither can happen.
+        match self.read(&pod, target, requested)? {
+            Some(answer) => Ok(answer),
+            None => {
+                let _guard = pod.lock();
+                self.read(&pod, target, requested)?
+                    .ok_or_else(|| file::failed("a file could not be read", "its bytes are gone"))
+            }
+        }
+    }
+
+    /// The document as it is now; `None` when it may have changed while it was read.
+    fn read(
+        &self,
+        pod: &PodStore,
+        target: &Target,
+        requested: Option<&str>,
+    ) -> Result<Option<Representation<Body>>> {
+        let found = kind(pod.handle(), &target.graph)?
             .ok_or_else(|| Error::NotFound(format!("{} does not exist", target.name)))?;
-        match kind {
+        match found {
             Kind::Rdf => {
-                drop(guard);
                 let face = face(requested)?;
-                let bytes = serialize(triples_of(pod.handle(), &target.graph)?, face)?;
-                Ok(Representation::new(ReprType::new(face), bytes).into_body())
+                let triples = triples_of(pod.handle(), &target.graph)?;
+                // One read of a graph is one state of it, so only an empty one is in doubt.
+                if triples.is_empty() && kind(pod.handle(), &target.graph)? != Some(Kind::Rdf) {
+                    return Ok(None);
+                }
+                let bytes = serialize(triples, face)?;
+                Ok(Some(
+                    Representation::new(ReprType::new(face), bytes).into_body(),
+                ))
             }
             Kind::File {
                 hex,
@@ -1458,14 +1522,18 @@ impl DocumentEndpoint {
                         ),
                     });
                 }
+                if !pod.content.join(&hex).is_file() {
+                    return Ok(None);
+                }
                 let id = ContentId::parse(&format!("b3:{hex}"))
                     .map_err(|e| Error::Endpoint(format!("a stored file's digest: {e}")))?;
-                let opened = Opened::open(&pod.content, id, len)?;
-                drop(guard);
-                Ok(Representation::from_body(
+                let Ok(opened) = Opened::open(&pod.content, id, len) else {
+                    return Ok(None);
+                };
+                Ok(Some(Representation::from_body(
                     ReprType::new(media_type),
                     Body::replay(opened),
-                ))
+                )))
             }
         }
     }
@@ -1508,7 +1576,11 @@ impl DocumentEndpoint {
         // Content-Type header field, with a status code of 400." A body with no type is read
         // as RDF, and refused below unless it is empty.
         if let Some(content_type) = content_type {
-            if !matches!(media_base(content_type).as_str(), TURTLE | JSON_LD) {
+            let media = media_base(content_type);
+            if OTHER_RDF.contains(&media.as_str()) {
+                return Err(unsupported_rdf(&media));
+            }
+            if !matches!(media.as_str(), TURTLE | JSON_LD) {
                 let media_type = file_media_type(content_type)?;
                 return self.sink_file(inv, target, media_type, conditions).await;
             }
@@ -1661,13 +1733,13 @@ impl DocumentEndpoint {
         match written {
             Ok((created, old)) => {
                 if let Some(old) = old.filter(|old| Some(old.as_str()) != new) {
-                    pod.collect(&old)?;
+                    pod.collect(&old);
                 }
                 Ok(created)
             }
             Err(error) => {
                 if let Some(new) = new {
-                    pod.collect(new)?;
+                    pod.collect(new);
                 }
                 Err(error.into())
             }
@@ -1693,7 +1765,7 @@ impl DocumentEndpoint {
                 clear_in(txn, &graph)
             })?;
         if let Some(old) = old {
-            pod.collect(&old)?;
+            pod.collect(&old);
         }
         Ok(ack(format!("deleted {}", target.name)))
     }
@@ -1919,5 +1991,47 @@ mod tests {
             refused.to_string(),
             "unavailable: all 1 open pod stores are in use; try again shortly"
         );
+    }
+
+    /// A write holds the pod's lock for as long as its update takes. A reader that waited for
+    /// it would hold a thread that every other pod's requests need.
+    #[test]
+    fn a_read_does_not_wait_for_a_write_to_its_pod() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = NameMap::by_host(&[("alice", "alice.pods.example", &[][..])]).unwrap();
+        let documents = Documents::new(map, dir.path()).unwrap();
+        let kernel = Arc::new(ikigai_core::Kernel::new(Arc::new(documents.space())));
+        let bodies = [
+            ("card", TURTLE, &b"<#a> <#b> <#c> ."[..]),
+            ("cat.png", "image/png", &b"a picture"[..]),
+        ];
+        let request = |verb, path: &str| {
+            let name = format!("urn:solid:document:pod:alice:path:{path}");
+            ikigai_core::Request::new(verb, Iri::parse(name).unwrap())
+        };
+        fn wait<T>(work: impl std::future::Future<Output = T>) -> T {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            runtime.unwrap().block_on(work)
+        }
+        for (path, media, body) in bodies {
+            let put = request(Verb::Sink, path)
+                .with_arg(ARG_CONTENT, ArgRef::Inline(body.to_vec()))
+                .with_arg(ARG_CONTENT_TYPE, ArgRef::Inline(media.into()));
+            wait(kernel.issue(put, &Capability::root())).unwrap();
+        }
+        let pod = documents.pod("alice").unwrap();
+        let _write_in_progress = pod.lock();
+        for (path, ..) in bodies {
+            let (kernel, get) = (kernel.clone(), request(Verb::Source, path));
+            let (done, read) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(wait(kernel.issue(get, &Capability::root())).is_ok());
+            });
+            assert_eq!(
+                read.recv_timeout(Duration::from_secs(20)),
+                Ok(true),
+                "{path}"
+            );
+        }
     }
 }

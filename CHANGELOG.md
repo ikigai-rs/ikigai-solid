@@ -7,7 +7,7 @@ the release that carries it.
 
 - Stored files (`ikigai_solid::document` and the new `ikigai_solid::file`, build item B2, part
   2): a `Sink` whose `content-type` is not `text/turtle` or `application/ld+json` keeps the body
-  as a file, at most 256 MiB (`file::MAX_FILE_BYTES`), counted as it is read, with nothing kept
+  as a file (RDF in a type this server does not read is refused), at most 256 MiB (`file::MAX_FILE_BYTES`), counted as it is read, with nothing kept
   past it. The bytes are in the pod's own `content/` directory, named by their BLAKE3 digest; a
   record in the pod's store, written in the same update as the rest of the document, says which
   bytes, their type and their length. A file is served only as its own type (`as` may also be

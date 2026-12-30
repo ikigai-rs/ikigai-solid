@@ -395,6 +395,87 @@ async fn a_crash_leaves_the_old_document_or_the_new_one() {
 }
 
 #[tokio::test]
+async fn a_power_cut_never_leaves_a_record_without_its_bytes() {
+    // The store's commit reaches the write-ahead log without waiting for the disk, so a power
+    // cut may lose the log. Here every log is emptied, as the worst case, after a change that
+    // removes a file's bytes: the change itself must be on disk by then.
+    let owner = Capability::root();
+    let name = doc("alice", "thesis.pdf");
+    for change in ["replace", "to RDF", "delete"] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (_documents, kernel) = mount(dir.path());
+            let first = put(&kernel, &owner, &name, "application/pdf", b"first", &[]).await;
+            first.unwrap();
+        }
+        {
+            // Opening the store again puts the first write in its tables, out of the log.
+            let (_documents, kernel) = mount(dir.path());
+            get(&kernel, &owner, &name, None).await.unwrap();
+            match change {
+                "replace" => put(&kernel, &owner, &name, "application/pdf", b"second", &[]).await,
+                "to RDF" => put(&kernel, &owner, &name, TURTLE, CARD.as_bytes(), &[]).await,
+                _ => delete(&kernel, &owner, &name, &[]).await,
+            }
+            .unwrap();
+        }
+        for entry in std::fs::read_dir(dir.path().join("alice/store")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "log") {
+                std::fs::write(path, b"").unwrap();
+            }
+        }
+        let (_documents, kernel) = mount(dir.path());
+        let read = get(&kernel, &owner, &name, None).await;
+        match change {
+            "replace" => assert_eq!(read.unwrap().bytes, b"second"),
+            "to RDF" => assert!(text(&read.unwrap()).contains("Alice")),
+            _ => assert!(matches!(read, Err(Error::NotFound(_))), "{change}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn rdf_in_a_type_this_server_does_not_read_is_refused_not_kept() {
+    // Solid Protocol 0.11.0, section 5.5, asks for Turtle and JSON-LD of every RDF document. A
+    // body kept as a file is served only as its own type, so these are refused.
+    let dir = tempfile::tempdir().unwrap();
+    let (_documents, kernel) = mount(dir.path());
+    let name = doc("alice", "data");
+    for media in [
+        "application/n-triples",
+        "application/n-quads",
+        "application/rdf+xml",
+        "application/trig",
+        "text/n3",
+        "Text/N3; charset=utf-8",
+    ] {
+        let refused = put(&kernel, &Capability::root(), &name, media, b"x", &[])
+            .await
+            .unwrap_err();
+        let base = media.split(';').next().unwrap().to_ascii_lowercase();
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "invalid argument `content-type`: unsupported: a document is written as \
+                 text/turtle or application/ld+json, not {base}"
+            )
+        );
+    }
+    let long = format!("text/plain;a={}", "x".repeat(300));
+    let refused = put(&kernel, &Capability::root(), &name, &long, b"x", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "invalid argument `content-type`: too long: a file's media type may take at most 255 \
+         bytes, and this one takes 313"
+    );
+    let missing = get(&kernel, &Capability::root(), &name, None).await;
+    assert!(matches!(missing, Err(Error::NotFound(_))));
+}
+
+#[tokio::test]
 async fn the_bytes_cannot_be_staged_gives_a_fixed_sentence_without_the_path() {
     let dir = tempfile::tempdir().unwrap();
     let (_, kernel) = mount(dir.path());
@@ -924,8 +1005,16 @@ async fn a_pod_directory_in_the_older_layout_is_refused_not_shown_empty() {
     assert!(!pod.join("store").exists() && !pod.join("content").exists());
     drop(kernel);
 
-    // The upgrade step: move every file of the directory into `store/`.
+    // The upgrade step: move every file of the directory into `store/`. A step that stopped
+    // after making `store/` is still refused, not shown empty.
     std::fs::create_dir(pod.join("store")).unwrap();
+    {
+        let (_, kernel) = mount(dir.path());
+        let halfway = get(&kernel, &Capability::root(), &name, None).await;
+        assert!(matches!(halfway, Err(Error::Unavailable(_))));
+        let write = put(&kernel, &Capability::root(), &name, TURTLE, b"", &[]).await;
+        assert!(matches!(write, Err(Error::Unavailable(_))));
+    }
     for entry in std::fs::read_dir(&pod).unwrap() {
         let entry = entry.unwrap();
         if entry.file_name() != "store" {

@@ -64,8 +64,9 @@ case.
   timer if you want idle stores closed between requests. A pod the map does not hold is refused,
   and no directory is made for it.
 - **Faces.** An RDF document's `Source` serves Turtle by default, or JSON-LD with `as=application/ld+json`. `Sink`
-  takes a body in either type, named by `content-type`. Any other type is refused, and so is a
-  body with no type, unless the body is empty. A body is at
+  takes a body in either type, named by `content-type`. A body of any other type is a stored
+  file (below), except the five RDF types this server does not read, which are refused:
+  N-Triples, N-Quads, RDF/XML, TriG and N3. A body with no type is refused, unless it is empty. An RDF body is at
   most 16 MiB, checked before it is parsed, and JSON-LD may nest at most 64 levels. A JSON-LD
   document's remote context is never fetched: the body is refused instead. A JSON-LD body that
   is not valid JSON (text after it, a number out of range) is refused before it is parsed, and
@@ -96,7 +97,9 @@ case.
 ### Stored files
 
 A `Sink` whose `content-type` is neither `text/turtle` nor `application/ld+json` stores the body
-as a file: images, PDFs and anything else.
+as a file: images, PDFs and anything else. RDF in another type (`application/n-triples`,
+`application/n-quads`, `application/rdf+xml`, `application/trig`, `text/n3`) is refused, because a
+file is served only as its own type and Solid asks for Turtle and JSON-LD of every RDF document.
 
 - **Where.** The bytes go to `{root}/{pod_directory(pod)}/content/{hex}`, where `{hex}` is the
   64 lower-case hex digits of their BLAKE3 digest. The name never comes from the document's
@@ -105,8 +108,10 @@ as a file: images, PDFs and anything else.
   removed when neither needs it. Which bytes a document holds, their type and their length are
   recorded in the pod's store.
 - **One write.** A body is written to `content/incoming/` as it arrives, put on disk, and moved
-  into place whole. The document changes in one store update, which is the commit: a crash
-  leaves the old document or the new one. Replacing RDF with a file, or a file with RDF, leaves
+  into place whole. The document changes in one store update, which is the commit: a crash or a
+  power cut leaves the old document or the new one. A power cut may undo the last writes, since
+  the store does not wait for the disk; the store is put on disk before any old bytes are
+  removed, so what it undoes to is whole. Replacing RDF with a file, or a file with RDF, leaves
   nothing of the old one, and a delete removes the bytes. Bytes no record names, which a crash
   can leave, and half-received bodies are removed when the pod's store next opens. Other names in
   `content/` are left alone and logged.
@@ -120,7 +125,7 @@ as a file: images, PDFs and anything else.
   (`file::CHUNK_BYTES`), with its length, its digest as validator and reads from an offset, so
   ikigai-web 0.8.2 streams it, with an `ETag` and ranges. `Kernel::issue` reads it whole.
 - **The type.** `content-type` is checked by the `mime` crate. A wildcard (`image/*`) or
-  anything that is not a media type is refused. A body with content and no type is refused,
+  anything that is not a media type is refused, and so is one over 255 bytes. A body with content and no type is refused,
   as before.
 - **Uploaded files cannot act as their reader** (the note's decision 23). The door must serve
   every stored file with `Content-Security-Policy: sandbox` and

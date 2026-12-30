@@ -96,7 +96,11 @@ DNS and certificate setup are outside the library.
   - `not acceptable: {type} is not served; a document is served as text/turtle or
     application/ld+json`
   - `unsupported: a document is written as text/turtle or application/ld+json, not {type}`:
-    still written, but no longer reached, since a body of any other type is a stored file
+    said of N-Triples, N-Quads, RDF/XML, TriG and N3, pinned by
+    `rdf_in_a_type_this_server_does_not_read_is_refused_not_kept` in
+    `crates/ikigai-solid/tests/file.rs`; a body of any other type is a stored file
+  - `too long: a file's media type may take at most 255 bytes, and this one takes {size}`, pinned
+    by the same test
   - `missing: say the body's type: text/turtle or application/ld+json for RDF, or the file's
     own type` (changed with stored files, build item B2 part 2)
   - `malformed: {type} is not a media type a file can be stored as; say the body's type, for
