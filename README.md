@@ -19,10 +19,28 @@ What it is to serve:
 It is to come in two parts: a library any ikigai host can mount, and a small server that mounts it
 and little else.
 
-The proposed design is
-[ikigai-core pull request 458](https://github.com/ikigai-rs/ikigai-core/pull/458).
+The library maps HTTPS addresses to document and access control list (ACL) names and back.
+It does not serve requests yet. See the
+[accepted design](https://github.com/ikigai-rs/ikigai-core/blob/main/docs/design/solid-host.md).
 
-Status: scaffold. Nothing is built and nothing is published.
+## Pod addresses
+
+Give each pod its own host name. Choose one canonical name for links and list any aliases
+with the same pod in `NameMap::by_host`. For example, if `alice.example` is an alias for
+`alice.pods.example`, both addresses name the same pod. The map returns links under
+`https://alice.pods.example/`. An unlisted host always fails, even if its DNS record works.
+
+- For subdomains, reserve a domain for pods. Point a wildcard DNS record such as
+  `*.pods.example` at the server using A for IPv4 or AAAA for IPv6. Use a TLS certificate
+  covering `*.pods.example` for hosts one level below that domain.
+- For a personal domain or alias, point its A or AAAA record at the server, or use a CNAME
+  where allowed. Include that host name on a TLS certificate. The pod wildcard covers
+  neither `alice.example` nor `pods.example`.
+- If one person owns every pod, `NameMap::single_owner` can share one host. Point its A or
+  AAAA record at the server and get a certificate for that host. List each pod key explicitly.
+  For example, `https://home.example/alice/` selects the pod with the key `alice`.
+
+Keep sign-in on a separate domain from the pods and their parent domain.
 
 ## License
 
