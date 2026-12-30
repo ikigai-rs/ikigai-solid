@@ -5,6 +5,13 @@ the release that carries it.
 
 ## Unreleased
 
+- The outbound fetcher's fourth round: a verified fetch that ran out of time waiting for a place
+  fails with the new `FetchError::NoPlace`, which is not kept, so the next request for that
+  address is fetched instead of refused for 60 seconds, and the operator's sentence no longer
+  blames the remote host; a hop takes its places before its name is looked up, so callers who
+  leave start at most 32 lookups at once; IPv6 and IPv4 addresses take turns before the 4 to try
+  are taken, so four silent IPv6 addresses no longer hide a working IPv4 one. `FetchError` has a
+  new variant.
 - Map HTTPS addresses to document and ACL names and back. Each pod can have a canonical
   host and aliases. A single owner can also use pod paths on one host. The library now
   encodes WebIDs for use in resource names. Invalid host tables return descriptive errors.

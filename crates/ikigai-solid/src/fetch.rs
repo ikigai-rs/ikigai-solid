@@ -16,14 +16,19 @@
 //! - **Only `https`**, port 443 unless the [`IssuerPolicy`] names another; 256 KiB and 5 seconds
 //!   per fetch (the redirects and every wait for a place included); no cookies, no credentials
 //!   sent, and an address or issuer given with a user name or password is refused.
-//! - **At most 4 addresses are tried.** Every address the name resolves to is checked; then the
-//!   first 4 are tried in order, each with an equal share of the time left to connect.
+//! - **At most 4 addresses are tried.** Every address the name resolves to is checked; then IPv6
+//!   and IPv4 addresses take turns, from the family of the first, in the resolver's order, and
+//!   the first 4 of that order are tried, each with an equal share of the time left to connect.
 //! - **Unauthenticated starts are limited.** Before a token has verified ([`Start::Unauthenticated`])
 //!   only an admitted issuer's discovery document and key set may be fetched; at most 4 such
 //!   fetches at once host-wide, at most 1 per issuer (the others wait for its result, at most 5
 //!   seconds for its place), and a failed issuer is refused for 60 seconds.
 //! - **Verified fetches are limited too**: at most 32 at once host-wide and 4 at once to one
-//!   remote host, since a fetch goes on after its caller leaves.
+//!   remote host, since a fetch goes on after its caller leaves. Each hop takes its places
+//!   before its name is looked up, so at most 32 such lookups run at once. A fetch whose 5
+//!   seconds run out while it waits for a place never asked its address: it fails with
+//!   [`FetchError::NoPlace`], which is not kept (nor does it start a key set's refresh
+//!   interval), and a remote host with no fetches is forgotten.
 //! - **Cache lifetime is capped**: profiles at the lesser of their expiry and 10 minutes,
 //!   discovery and key sets at the lesser of their expiry and 1 hour but at least 60 seconds
 //!   (an answer with no stated expiry, `no-store` or less is kept 60 seconds), failures 60
@@ -77,11 +82,12 @@ pub struct Limits {
     /// issuers recorded: 4,096. A full cache drops profiles and failures before discovery
     /// documents and key sets; a full record drops its oldest entry.
     pub max_entries: usize,
-    /// The most fetches at once, host-wide, after a token has verified: 32.
+    /// The most fetches at once, host-wide, after a token has verified: 32. A name is looked up
+    /// only once a place is taken.
     pub verified_at_once: usize,
     /// The most fetches at once to one remote host, after a token has verified: 4.
     pub per_host_at_once: usize,
-    /// The most of a name's checked addresses tried, in order, for one fetch: 4.
+    /// The most of a name's checked addresses tried for one fetch, IPv6 and IPv4 taking turns: 4.
     pub max_addresses: usize,
     /// The most bytes of answers and failures kept at once: 64 MiB.
     pub max_cache_bytes: usize,
@@ -235,6 +241,10 @@ pub enum FetchError {
     IssuerFailedRecently(Url),
     /// Every slot for unauthenticated fetches is in use.
     Busy,
+    /// After a token verified, no place among the fetches already running came free within
+    /// [`Limits::timeout`], so this address was never asked. It is not the address's failure
+    /// and is not kept: the next request for it is fetched.
+    NoPlace(Url),
     /// The answer's status was not a success.
     Status(Url, u16),
     /// The answer was larger than [`Limits::max_bytes`].
@@ -320,6 +330,11 @@ impl fmt::Display for Detail<'_> {
             }
             FetchError::Busy => f.write_str(
                 "Fetch refused: too many sign-ins are being checked at once; try again shortly.",
+            ),
+            FetchError::NoPlace(u) => write!(
+                f,
+                "Fetch refused: too many fetches were already running to start {u} within {} seconds; it was not asked, and the next request for it is tried again.",
+                limits.timeout.as_secs()
             ),
             FetchError::Status(u, s) => write!(f, "Fetch failed: {u} answered with status {s}."),
             FetchError::TooLarge(u) => write!(
@@ -501,10 +516,7 @@ struct Places<'a> {
 impl Drop for Places<'_> {
     fn drop(&mut self) {
         drop(self.host.take());
-        self.inner
-            .lock()
-            .host_places
-            .retain(|_, s| Arc::strong_count(s) > 1);
+        self.inner.forget_idle_hosts();
     }
 }
 
@@ -554,7 +566,9 @@ impl Fetcher {
     /// must take the `jwks_uri` from the issuer's own discovery document.
     ///
     /// [`SystemResolver`] asks the system on a blocking thread: slow DNS can hold that thread
-    /// longer than [`Limits::timeout`], though the fetch itself gives up at the limit.
+    /// longer than [`Limits::timeout`], though the fetch itself gives up at the limit. A lookup
+    /// starts only inside a place, so at most [`Limits::verified_at_once`] plus
+    /// [`Limits::unauthenticated_at_once`] lookups are ever started at once by fetches.
     pub fn new(
         resolver: Arc<dyn Resolver>,
         transport: Arc<dyn Transport>,
@@ -742,9 +756,11 @@ impl Inner {
                     .map_err(|_| FetchError::Busy)?,
             );
         }
+        let mut last_fetched = None;
         if kind == Kind::KeySet {
             let mut state = self.lock();
             let now = Instant::now();
+            last_fetched = state.key_sets_fetched.get(url.as_str()).copied();
             // A full record drops its oldest entry: it never stops recording.
             let stale = now.checked_sub(limits.refresh_interval).unwrap_or(now);
             State::record(
@@ -756,17 +772,38 @@ impl Inner {
             );
         }
         let deadline = Instant::now() + limits.timeout;
-        let (result, expires_in) = match tokio::time::timeout(
-            limits.timeout,
-            self.follow(url, issuer.is_none(), deadline),
+        // The hop waiting for a place, while it waits: time running out then is not a timeout.
+        let waiting = Mutex::new(None);
+        let (result, expires_in) = match tokio::time::timeout_at(
+            deadline,
+            self.follow(url, issuer.is_none(), deadline, &waiting),
         )
         .await
         {
             Ok(Ok((fetched, expires_in))) => (Ok(fetched), expires_in),
             Ok(Err(e)) => (Err(e), None),
-            Err(_) => (Err(FetchError::TimedOut(url.clone())), None),
+            Err(_) => match waiting.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                Some(hop) => {
+                    // The places' future was dropped while it waited.
+                    self.forget_idle_hosts();
+                    (Err(FetchError::NoPlace(hop)), None)
+                }
+                None => (Err(FetchError::TimedOut(url.clone())), None),
+            },
         };
-        self.remember(url, kind, issuer, &result, expires_in);
+        if let Err(FetchError::NoPlace(_)) = result {
+            // The address was never asked: nothing is kept, and a key set's refresh interval
+            // runs from its last real fetch.
+            if kind == Kind::KeySet {
+                let mut state = self.lock();
+                match last_fetched {
+                    Some(at) => state.key_sets_fetched.insert(url.to_string(), at),
+                    None => state.key_sets_fetched.remove(url.as_str()),
+                };
+            }
+        } else {
+            self.remember(url, kind, issuer, &result, expires_in);
+        }
         drop(_issuer_guard);
         self.lock()
             .issuer_locks
@@ -834,30 +871,42 @@ impl Inner {
     /// Follows `url` and its redirects, checking each name's addresses before connecting.
     ///
     /// After a token verified, each hop first takes a place at its remote host and then one of
-    /// the host-wide places, and gives both back before a redirect is followed. Every wait is
-    /// inside the caller's [`Limits::timeout`].
+    /// the host-wide places, before its name is looked up, and gives both back before a redirect
+    /// is followed. Every wait is inside the caller's [`Limits::timeout`]; running out of it while
+    /// waiting for a place is [`FetchError::NoPlace`], recorded in `waiting`.
     async fn follow(
         &self,
         url: &Url,
         verified: bool,
         deadline: Instant,
+        waiting: &Mutex<Option<Url>>,
     ) -> Result<(Fetched, Option<Duration>), FetchError> {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
-            let addresses = self.checked_addresses(&current).await?;
+            // The places come first, so callers who left cannot start lookups beyond them; the
+            // name is then resolved and every address checked before any connection.
             let places = if verified {
-                Some(self.places(&current).await)
+                // Waiting for a place is not the remote host's fault: running out of time here
+                // is its own result, which is not kept.
+                *waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(current.clone());
+                let places = self.places(&current).await;
+                if Instant::now() >= deadline {
+                    return Err(FetchError::NoPlace(current));
+                }
+                *waiting.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                Some(places)
             } else {
                 None
             };
+            let addresses = self.checked_addresses(&current).await?;
             if Instant::now() >= deadline {
                 return Err(FetchError::TimedOut(url.clone()));
             }
-            // The first checked addresses in order, the next only when one cannot be reached. Each
-            // has an equal share of the time left to connect; running out of it is a failed
-            // connection.
-            let tries: Vec<SocketAddr> = addresses
+            // The first checked addresses, IPv6 and IPv4 taking turns, the next only when one
+            // cannot be reached. Each has an equal share of the time left to connect; running out
+            // of it is a failed connection.
+            let tries: Vec<SocketAddr> = alternate(addresses)
                 .into_iter()
                 .take(self.limits.max_addresses)
                 .collect();
@@ -975,11 +1024,36 @@ impl Inner {
             .collect())
     }
 
+    /// Forgets every remote host no fetch holds or waits for a place at.
+    fn forget_idle_hosts(&self) {
+        self.lock()
+            .host_places
+            .retain(|_, s| Arc::strong_count(s) > 1);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// `addresses` with IPv6 and IPv4 taking turns, from the family of the first, each family in
+/// the resolver's order; the rest of the longer family follows. So a name with many unreachable
+/// addresses of one family still has one of the other tried.
+fn alternate(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let mut out = Vec::with_capacity(addresses.len());
+    let (first, second): (Vec<_>, Vec<_>) =
+        addresses.into_iter().partition(|a| a.is_ipv6() == first_v6);
+    let (mut a, mut b) = (first.into_iter(), second.into_iter());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => break,
+            (x, y) => out.extend(x.into_iter().chain(y)),
+        }
+    }
+    out
 }
 
 /// `url` without its fragment (`card#me` and `card` are one document), refused when it carries
@@ -1104,3 +1178,7 @@ fn classify(e: reqwest::Error) -> TransportError {
 #[cfg(test)]
 #[path = "transport_tests.rs"]
 mod transport_tests;
+
+#[cfg(test)]
+#[path = "places_tests.rs"]
+mod places_tests;

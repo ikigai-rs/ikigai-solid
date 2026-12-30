@@ -47,6 +47,12 @@ Keep sign-in on a separate domain from the pods and their parent domain.
 - The outbound fetcher (B6a): under the open issuer policy, four slow issuers can hold all four
   places for unauthenticated fetches, for up to the fetch time limit each. A place kept for the
   issuers the operator lists is left for later.
+- The outbound fetcher, after a token verifies: at most 32 fetches at once host-wide and 4 to
+  one remote host, each taking its place before the name is looked up. A fetch that waited its
+  whole 5 seconds for a place fails, but is not kept: the operator's log says the fetcher was
+  busy (`FetchError::NoPlace`), and the next request for that address is fetched. The wait is
+  not shortened, since a shorter one made a steady overload worse. Of a name's checked
+  addresses, at most 4 are tried, IPv6 and IPv4 taking turns.
 - The real transport states no expiry: a `Cache-Control` reader belongs in ikigai-http, which has
   a private one, and none is written here. Until it is shared, discovery and key sets are kept 60
   seconds and profiles not at all.
