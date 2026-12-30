@@ -573,6 +573,8 @@ impl Fetcher {
                 if kind == Kind::Profile {
                     return Err(FetchError::ProfileBeforeVerified(url.clone()));
                 }
+                // Refused before the policy sees it, and never repeated.
+                no_credentials(issuer)?;
                 if !inner.policy.admits(issuer) {
                     return Err(FetchError::IssuerNotAdmitted(issuer.clone()));
                 }
@@ -957,14 +959,22 @@ impl Inner {
 /// `url` without its fragment (`card#me` and `card` are one document), refused when it carries
 /// a user name or password. The refusal names the address without them.
 fn plain(url: &Url) -> Result<Url, FetchError> {
+    no_credentials(url)?;
     let mut url = url.clone();
     url.set_fragment(None);
-    if !url.username().is_empty() || url.password().is_some() {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        return Err(FetchError::Credentials(url));
-    }
     Ok(url)
+}
+
+/// Refuses `url` when it carries a user name or password; the refusal names it without them.
+fn no_credentials(url: &Url) -> Result<(), FetchError> {
+    if url.username().is_empty() && url.password().is_none() {
+        return Ok(());
+    }
+    let mut bare = url.clone();
+    bare.set_fragment(None);
+    let _ = bare.set_username("");
+    let _ = bare.set_password(None);
+    Err(FetchError::Credentials(bare))
 }
 
 /// The system's resolver, through `tokio::net::lookup_host`.

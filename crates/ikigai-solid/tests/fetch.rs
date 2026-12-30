@@ -1794,3 +1794,53 @@ async fn a_redirect_location_over_2048_bytes_is_refused() {
         Err(FetchError::BadRedirect(from.clone()))
     );
 }
+
+// ---- Third round: an issuer with a user name or password ----
+
+/// Admits every issuer, and records each one it was asked about.
+#[derive(Default)]
+struct RecordingPolicy(Mutex<Vec<String>>);
+
+impl IssuerPolicy for RecordingPolicy {
+    fn admits(&self, issuer: &Url) -> bool {
+        self.0.lock().unwrap().push(issuer.to_string());
+        true
+    }
+}
+
+#[tokio::test]
+async fn an_issuer_with_a_user_name_or_password_is_refused_before_the_policy() {
+    let policy = Arc::new(RecordingPolicy::default());
+    let transport = Arc::new(StubTransport::default());
+    let fetcher = Fetcher::new(
+        Arc::new(StubResolver::default().with("idp.example", &[&[PUBLIC]])),
+        transport.clone(),
+        policy.clone(),
+        Vec::new(),
+        Limits::default(),
+    );
+    let jwks = url("https://idp.example/jwks");
+    for given in [
+        "https://alice:hunter2@idp.example/",
+        "https://alice@idp.example/",
+        "https://:hunter2@idp.example/",
+    ] {
+        let issuer = url(given);
+        let err = fetcher
+            .fetch(
+                &jwks,
+                Kind::KeySet,
+                Start::Unauthenticated { issuer: &issuer },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, FetchError::Credentials(url("https://idp.example/")));
+        let said = format!("{} {} {err:?}", err, err.detail(&Limits::default()));
+        assert!(
+            !said.contains("alice") && !said.contains("hunter2"),
+            "{said}"
+        );
+    }
+    assert!(policy.0.lock().unwrap().is_empty());
+    assert!(transport.calls().is_empty());
+}
