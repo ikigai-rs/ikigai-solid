@@ -21,7 +21,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
 | Last reviewed | 2026-12-29 |
-| Next review | when the crate adds another error sentence, a face or a description |
+| Next review | when the host first serves the fetcher's public sentence (build item B6), or when a face, a description or another configuration error arrives |
 
 ## Commitment
 
@@ -35,7 +35,9 @@ what has not been tested.
 
 ### In scope
 
-The name map returns identifiers or `None` for addresses and names. Invalid configuration
+What the crate emits today that people read:
+
+**The name map** returns identifiers or `None` for addresses and names. Invalid configuration
 returns an operator-facing error. The sentences below are pinned by
 `host_table_errors_explain_the_problem`; quoted values escape control characters:
 
@@ -51,7 +53,30 @@ certificates. The tests `aliases_case_and_ports_return_the_canonical_host` and
 `unknown_hosts_and_pods_have_one_refusal` check the address examples and refusal behavior.
 DNS and certificate setup are outside the library.
 
-Future output to track includes
+- **The outbound fetcher's public sentence** (`ikigai_solid::fetch::PUBLIC_SENTENCE`, which
+  every `FetchError` displays as): "A profile or key this request needs could not be fetched;
+  try again later." It is the same for every failed fetch, so it tells a stranger nothing about
+  an address. Pinned by `refusal_sentences_are_plain_words` in
+  `crates/ikigai-solid/tests/fetch.rs`. The host will carry it in sign-in error bodies when B6
+  lands.
+- **The operator's sentences** (`FetchError::detail`), for the host's log only, never sent to
+  whoever made the request: one sentence each, starting with "Fetch refused:" or "Fetch
+  failed:", then naming the address and what was wrong: not `https`; a port the issuer policy
+  does not allow; a name that did not resolve; a name that resolves to an address that is not
+  public, with the kind of address in words (`ikigai_solid::address::NotPublic`, displayed: "a
+  loopback address", "a private address", "a link-local address", "an unspecified address", "a
+  multicast address", "the broadcast address", "a shared address space address", "a
+  documentation address", "a benchmarking address", "a reserved address", "this host's own
+  address"); more redirects than the limit (in words: "more than once", "more than twice", "more
+  than 3 times"); a redirect without a usable Location (none, or one over the length limit); a profile
+  before the token verified; an issuer this host does not trust; an issuer that failed recently;
+  too many sign-ins being checked at once; a status that is not a success; more than the size
+  limit; longer than the time limit; a failed connection; an address or an issuer given with a
+  user name or password (which the sentence does not repeat); a key set fetched again too soon.
+  The numbers are read from the fetcher's `Limits`. Every sentence is pinned exactly by the same
+  test. `FetchError`'s `Debug` form carries the same detail, so it is for the log too.
+
+Still to come, each listed here with its form and its test when it arrives:
 
 - the sentences that refuse (an access rule it will not store, a sign-in it does not accept, a
   pod that is full, a pod stored in a newer format), which arrive as HTTP error bodies;
@@ -73,7 +98,8 @@ terminal control characters from untrusted input; American English.
 
 ## Conformance status
 
-No conformance claim. The operator errors have not been reviewed with a screen reader.
+No conformance claim. The output is the operator's configuration errors and the fetcher's sentences, each pinned by a test
+and not yet served. None has been reviewed with a screen reader.
 
 ## Evidence
 
@@ -81,11 +107,17 @@ No conformance claim. The operator errors have not been reviewed with a screen r
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`, run by `cargo test` |
+| Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
 | Text faces read by a screen reader | Blocked | no face exists yet; no screen-reader session has been run |
 
 ## Known limitations
 
 No screen reader review of the operator instructions or configuration errors has been run.
+
+The fetcher's sentences quote the address that was refused as the `url` crate writes
+it, which percent-encodes control characters, so no terminal control character from the address
+reaches the sentence.
 
 ## Contributor requirements
 
@@ -113,6 +145,10 @@ output people read.
 
 - 2026-12-29: recorded the name map and operator instructions.
 - 2026-12-29: first version, for the scaffold.
+- 2026-12-29: the outbound fetcher's refusal sentences (build item B6a).
+- 2026-12-29: one public sentence for every failed fetch; the detail kept for the operator's log.
+- 2026-12-29: the redirect sentence says "once" and "twice" in words; an issuer with a user name
+  or password is refused with the existing sentence, without repeating them.
 
 ## References
 

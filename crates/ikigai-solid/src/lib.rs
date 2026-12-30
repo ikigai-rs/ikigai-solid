@@ -1,6 +1,11 @@
 //! Pure name mapping for Solid documents and access control lists (ACLs).
 //! Mapping a name neither checks existence nor grants access.
+//!
+//! [`fetch`] reads profiles, issuer discovery and key sets from public addresses only.
 #![forbid(unsafe_code)]
+
+pub mod address;
+pub mod fetch;
 
 use oxiri::{Iri, IriRef};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
