@@ -863,8 +863,9 @@ impl Inner {
     /// Follows `url` and its redirects, checking each name's addresses before connecting.
     ///
     /// After a token verified, each hop first takes a place at its remote host and then one of
-    /// the host-wide places, and gives both back before a redirect is followed. Every wait is
-    /// inside the caller's [`Limits::timeout`].
+    /// the host-wide places, before its name is looked up, and gives both back before a redirect
+    /// is followed. Every wait is inside the caller's [`Limits::timeout`]; running out of it while
+    /// waiting for a place is [`FetchError::NoPlace`], recorded in `waiting`.
     async fn follow(
         &self,
         url: &Url,
@@ -875,7 +876,8 @@ impl Inner {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
-            let addresses = self.checked_addresses(&current).await?;
+            // The places come first, so callers who left cannot start lookups beyond them; the
+            // name is then resolved and every address checked before any connection.
             let places = if verified {
                 // Waiting for a place is not the remote host's fault: running out of time here
                 // is its own result, which is not kept.
@@ -889,6 +891,7 @@ impl Inner {
             } else {
                 None
             };
+            let addresses = self.checked_addresses(&current).await?;
             if Instant::now() >= deadline {
                 return Err(FetchError::TimedOut(url.clone()));
             }
