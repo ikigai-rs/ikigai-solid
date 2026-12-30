@@ -2297,7 +2297,7 @@ fn a_fetch_task_never_polled_does_not_fail_its_address_afterwards() {
         let _inside = first.enter();
         // The caller is polled once, which starts the fetch's task, and then leaves. Nothing
         // runs the runtime, so the task is polled zero times before the runtime ends.
-        let mut fetch = Box::pin(r.fetcher.fetch(&card, Kind::Profile, Start::Verified));
+        let mut fetch = std::pin::pin!(r.fetcher.fetch(&card, Kind::Profile, Start::Verified));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(fetch.as_mut().poll(&mut cx), Poll::Pending));
     }

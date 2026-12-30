@@ -150,10 +150,10 @@ output people read.
 - 2026-12-29: one public sentence for every failed fetch; the detail kept for the operator's log.
 - 2026-12-29: the redirect sentence says "once" and "twice" in words; an issuer with a user name
   or password is refused with the existing sentence, without repeating them.
+- 2026-12-30: the sentence for a fetch that found no place among those running, which does not
+  blame the address it never asked.
 
 ## References
 
 - [WCAG 2.2](https://www.w3.org/TR/WCAG22/)
 - [ikigai-cli's ACCESSIBILITY.md](https://github.com/ikigai-rs/ikigai-cli/blob/main/ACCESSIBILITY.md), the model this file follows
-- 2026-12-30: the sentence for a fetch that found no place among those running, which does not
-  blame the address it never asked.
