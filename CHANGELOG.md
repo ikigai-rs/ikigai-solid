@@ -9,6 +9,30 @@ the release that carries it.
   host and aliases. A single owner can also use pod paths on one host. The library now
   encodes WebIDs for use in resource names. Invalid host tables return descriptive errors.
   ACL subjects reject dot segments, and disguised ACL suffixes are refused.
-
+- The outbound fetcher (`ikigai_solid::fetch`, build item B6a): WebID profiles, issuer discovery
+  and key sets fetched from public addresses only, checked on the resolved address and connected
+  to at that address; redirects followed by the fetcher, at most 3, each rechecked; `https` on
+  port 443 only, 256 KiB and 5 seconds per fetch; before a token verifies, only an admitted
+  issuer's discovery and keys, at most 4 such fetches at once and 1 per issuer, a failed issuer
+  refused for 60 seconds; cache lifetimes capped at 10 minutes for profiles, 1 hour for discovery
+  and keys, 60 seconds for failures. Its refusals are sentences, listed in `ACCESSIBILITY.md`.
+- The outbound fetcher's second round: one fetch's result goes to everyone waiting for it, in a
+  task of its own; discovery and key sets are kept at least 60 seconds; the key-set refresh
+  interval runs on its own clock; a waiting request gives up after 10 seconds; an address with a
+  user name or password is refused; a failure never replaces good keys; every failed fetch shows
+  a stranger one sentence, the detail going to the operator's log (`FetchError::detail`); the
+  fragment is dropped; each checked address is tried in order. `Fetcher` is now `Clone`, and
+  `ReqwestTransport` is no longer `Copy`.
+- The outbound fetcher's third round: a key-set refresh joins a fetch of that key set already
+  running, so every sign-in during a key rotation gets the new keys; a fetch task that panics or
+  whose runtime ends no longer fails its address until restart; after a token verifies, at most
+  32 fetches run at once host-wide and 4 to one remote host (`Limits::verified_at_once`,
+  `Limits::per_host_at_once`), a host's place given back before a redirect; at most 4 of a
+  name's addresses are tried (`Limits::max_addresses`), each with a share of the time left to
+  connect; the cache is bounded by 64 MiB as well as 4,096 entries and drops profiles and
+  failures before discovery documents and key sets (`Limits::max_cache_bytes`); a redirect's
+  `Location` is at most 2,048 bytes (`Limits::max_location`); an issuer with a user name or
+  password is refused before the issuer policy is asked. `Transport::get` takes a
+  `connect_within` share of the time.
 - The repository: a workspace with one empty crate, CI, the agent rules and the accessibility
   statement. Nothing is served yet.
