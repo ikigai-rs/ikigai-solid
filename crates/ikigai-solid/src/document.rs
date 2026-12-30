@@ -788,7 +788,7 @@ impl Condition {
             (Self::Any, Some(_)) => true,
             (Self::Tags(tags), Some(current)) => tags
                 .iter()
-                .any(|tag| (!strong || !tag.weak) && current.iter().any(|now| *now == tag.opaque)),
+                .any(|tag| (!strong || !tag.weak) && current.contains(&tag.opaque)),
         }
     }
 }

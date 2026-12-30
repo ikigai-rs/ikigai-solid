@@ -102,6 +102,18 @@ Containers (folders), stored files such as images, and access lists come in late
 - Documents: ikigai-web 0.8.2 checks `If-Match` and `If-None-Match` itself, with a read before
   the write, and does not pass them on. The Solid door (B7) must pass them as `if-match` and
   `if-none-match` for the check to be part of the write.
+- Documents: one lock is held for all pods while a pod's store opens, so a slow opening delays
+  requests for other pods. Left for a later item.
+- Documents: no face is cached yet, though the design note says each is; every read serializes
+  the document again. Left for a later item.
+- Documents: a failed `if-match` or `if-none-match` and a conflict are both `Error::Conflict`, so
+  the door cannot tell `412` from `409` yet. Left for a later item.
+- Documents: a served document can be larger than the 16 MiB body limit once prefixes are written
+  out in full. Left for a later item.
+- Documents: the count of JSON-LD context terms (768) is checked here. ikigai-jsonld has its own
+  check, which is not public; this one is to be replaced by it once it is published.
+- Documents: a pod key with a byte outside `a-z0-9-_.` now names a percent-encoded directory, so
+  an existing directory for such a key must be renamed (see the pull request's upgrade notes).
 - Documents: a write's time is kept to the millisecond. Two writes in the same millisecond have
   the same last-write time.
 - The real transport states no expiry: a `Cache-Control` reader belongs in ikigai-http, which has
