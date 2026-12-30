@@ -63,6 +63,10 @@ pub struct Limits {
     pub max_wait: Duration,
     /// The most answers and failures kept at once. A full cache keeps nothing new.
     pub max_entries: usize,
+    /// The most fetches at once, host-wide, after a token has verified: 32.
+    pub verified_at_once: usize,
+    /// The most fetches at once to one remote host, after a token has verified: 4.
+    pub per_host_at_once: usize,
 }
 
 impl Default for Limits {
@@ -79,6 +83,8 @@ impl Default for Limits {
             issuer_floor: Duration::from_secs(60),
             max_wait: Duration::from_secs(10),
             max_entries: 4096,
+            verified_at_once: 32,
+            per_host_at_once: 4,
         }
     }
 }
@@ -331,6 +337,8 @@ struct State {
     next_flight: u64,
     /// One fetch at a time per issuer for unauthenticated starts.
     issuer_locks: HashMap<String, Arc<AsyncMutex<()>>>,
+    /// The places for fetches after a token verified, one semaphore per remote host.
+    host_places: HashMap<String, Arc<Semaphore>>,
     /// When each key set was last fetched, apart from the cache: the refresh interval runs on it.
     key_sets_fetched: HashMap<String, Instant>,
 }
@@ -350,6 +358,23 @@ enum Look {
     Answer(Outcome),
     Join(watch::Receiver<Option<Outcome>>),
     Start,
+}
+
+/// A verified fetch's places. Dropping them gives them back and forgets a host nobody waits on.
+struct Places<'a> {
+    inner: &'a Inner,
+    _all: tokio::sync::SemaphorePermit<'a>,
+    host: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Drop for Places<'_> {
+    fn drop(&mut self) {
+        drop(self.host.take());
+        self.inner
+            .lock()
+            .host_places
+            .retain(|_, s| Arc::strong_count(s) > 1);
+    }
 }
 
 /// Removes its fetch's `flights` entry when dropped, however the fetch's task ends.
@@ -385,6 +410,7 @@ struct Inner {
     own: Vec<IpAddr>,
     limits: Limits,
     unauthenticated: Semaphore,
+    verified: Semaphore,
     state: Mutex<State>,
 }
 
@@ -412,6 +438,7 @@ impl Fetcher {
                 policy,
                 own,
                 unauthenticated: Semaphore::new(limits.unauthenticated_at_once),
+                verified: Semaphore::new(limits.verified_at_once),
                 limits,
                 state: Mutex::new(State::default()),
             }),
@@ -595,12 +622,17 @@ impl Inner {
                 state.key_sets_fetched.insert(url.to_string(), now);
             }
         }
-        let (result, expires_in) =
-            match tokio::time::timeout(limits.timeout, self.follow(url)).await {
-                Ok(Ok((fetched, expires_in))) => (Ok(fetched), expires_in),
-                Ok(Err(e)) => (Err(e), None),
-                Err(_) => (Err(FetchError::TimedOut(url.clone())), None),
-            };
+        let deadline = Instant::now() + limits.timeout;
+        let (result, expires_in) = match tokio::time::timeout(
+            limits.timeout,
+            self.follow(url, issuer.is_none(), deadline),
+        )
+        .await
+        {
+            Ok(Ok((fetched, expires_in))) => (Ok(fetched), expires_in),
+            Ok(Err(e)) => (Err(e), None),
+            Err(_) => (Err(FetchError::TimedOut(url.clone())), None),
+        };
         self.remember(url, kind, issuer, &result, expires_in);
         drop(_issuer_guard);
         self.lock()
@@ -669,13 +701,31 @@ impl Inner {
     }
 
     /// Follows `url` and its redirects, checking each name's addresses before connecting.
-    async fn follow(&self, url: &Url) -> Result<(Fetched, Option<Duration>), FetchError> {
+    ///
+    /// After a token verified, each hop first takes a place at its remote host and then one of
+    /// the host-wide places, and gives both back before a redirect is followed. Every wait is
+    /// inside the caller's [`Limits::timeout`].
+    async fn follow(
+        &self,
+        url: &Url,
+        verified: bool,
+        deadline: Instant,
+    ) -> Result<(Fetched, Option<Duration>), FetchError> {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
+            let addresses = self.checked_addresses(&current).await?;
+            let places = if verified {
+                Some(self.places(&current).await)
+            } else {
+                None
+            };
+            if Instant::now() >= deadline {
+                return Err(FetchError::TimedOut(url.clone()));
+            }
             // Every checked address in order, the next only when one cannot be reached.
             let mut answer = Err(FetchError::Connection(current.clone()));
-            for addr in self.checked_addresses(&current).await? {
+            for addr in addresses {
                 answer = self
                     .transport
                     .get(&current, addr, &self.limits)
@@ -689,6 +739,8 @@ impl Inner {
                     break;
                 }
             }
+            // A host's place is given back before a redirect to another host is followed.
+            drop(places);
             let answer = answer?;
             match answer.status {
                 301 | 302 | 303 | 307 | 308 => {
@@ -717,6 +769,31 @@ impl Inner {
                 }
                 status => return Err(FetchError::Status(current, status)),
             }
+        }
+    }
+
+    /// A place at `url`'s remote host, then one of the host-wide places for verified fetches.
+    async fn places(&self, url: &Url) -> Places<'_> {
+        let host = url.host_str().unwrap_or_default().to_owned();
+        let at_host = self
+            .lock()
+            .host_places
+            .entry(host)
+            .or_insert_with(|| Arc::new(Semaphore::new(self.limits.per_host_at_once)))
+            .clone();
+        let host = at_host
+            .acquire_owned()
+            .await
+            .expect("the fetcher never closes a semaphore");
+        let all = self
+            .verified
+            .acquire()
+            .await
+            .expect("the fetcher never closes a semaphore");
+        Places {
+            inner: self,
+            _all: all,
+            host: Some(host),
         }
     }
 

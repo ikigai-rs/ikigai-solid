@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -75,6 +76,18 @@ struct StubTransport {
     /// When set, every request waits for a permit first.
     gate: Option<Arc<Semaphore>>,
     delay: Option<Duration>,
+    /// Calls running now, and the most that ran at once.
+    running: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+/// Counts a running call down however it ends.
+struct Running(Arc<AtomicUsize>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl StubTransport {
@@ -122,6 +135,9 @@ impl Transport for StubTransport {
         _limits: &Limits,
     ) -> Result<Answer, TransportError> {
         self.calls.lock().unwrap().push((u.to_string(), addr));
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let _running = Running(self.running.clone());
         if self.unreachable.contains(&addr) {
             return Err(TransportError::Connection);
         }
@@ -1444,4 +1460,115 @@ fn a_fetch_task_whose_runtime_ends_does_not_fail_its_address_afterwards() {
         .block_on(r.fetcher.fetch(&card, Kind::Profile, Start::Verified))
         .unwrap();
     assert_eq!(&*got.body, b"profile");
+}
+
+// ---- Third round: bounded fetches after a token verifies ----
+
+#[tokio::test(start_paused = true)]
+async fn callers_who_leave_leave_at_most_32_fetches_running() {
+    let mut resolver = StubResolver::default();
+    let mut transport = StubTransport {
+        delay: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    for i in 0..1000 {
+        resolver = resolver.with(&format!("h{i}.example"), &[&[PUBLIC]]);
+        transport = transport.ok(&format!("https://h{i}.example/card"), "profile", DAY);
+    }
+    let r = Arc::new(rig(resolver, transport));
+    let mut callers = Vec::new();
+    for i in 0..1000 {
+        let r = r.clone();
+        callers.push(tokio::spawn(async move {
+            let card = url(&format!("https://h{i}.example/card"));
+            // The caller hangs up after a millisecond; its fetch goes on without it.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1),
+                r.fetcher.fetch(&card, Kind::Profile, Start::Verified),
+            )
+            .await;
+        }));
+    }
+    for caller in callers {
+        caller.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(r.transport.peak.load(Ordering::SeqCst), 32);
+    assert_eq!(r.transport.running.load(Ordering::SeqCst), 0);
+    // The wait for a place counts inside the 5 seconds: 32 at a time, one second each.
+    assert_eq!(r.transport.calls().len(), 32 * 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_thousand_profiles_at_one_host_fetch_at_most_4_at_once() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let mut transport = StubTransport {
+        delay: Some(Duration::from_millis(10)),
+        ..Default::default()
+    };
+    for i in 0..1000 {
+        transport = transport.ok(&format!("https://pub.example/{i}"), "profile", DAY);
+    }
+    let r = Arc::new(rig(resolver, transport));
+    let mut callers = Vec::new();
+    for i in 0..1000 {
+        let r = r.clone();
+        callers.push(tokio::spawn(async move {
+            let card = url(&format!("https://pub.example/{i}"));
+            r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await
+        }));
+    }
+    for caller in callers {
+        caller.await.unwrap().unwrap();
+    }
+    assert_eq!(r.transport.peak.load(Ordering::SeqCst), 4);
+    assert_eq!(r.transport.calls().len(), 1000);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redirect_between_two_full_hosts_gives_back_the_first_place() {
+    // Four fetches fill each host, and every one redirects to the other host. Holding a host's
+    // place while waiting for the other's would leave all eight waiting until the time ran out.
+    let resolver = StubResolver::default()
+        .with("a.example", &[&[PUBLIC]])
+        .with("b.example", &[&[PUBLIC_2]]);
+    let mut transport = StubTransport {
+        delay: Some(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    for i in 0..4 {
+        transport = transport
+            .redirect(
+                &format!("https://a.example/{i}"),
+                &format!("https://b.example/from-a/{i}"),
+            )
+            .redirect(
+                &format!("https://b.example/{i}"),
+                &format!("https://a.example/from-b/{i}"),
+            )
+            .ok(&format!("https://b.example/from-a/{i}"), "b", DAY)
+            .ok(&format!("https://a.example/from-b/{i}"), "a", DAY);
+    }
+    let r = Arc::new(rig(resolver, transport));
+    let began = tokio::time::Instant::now();
+    let mut callers = Vec::new();
+    for host in ["a", "b"] {
+        for i in 0..4 {
+            let r = r.clone();
+            callers.push(tokio::spawn(async move {
+                let u = url(&format!("https://{host}.example/{i}"));
+                r.fetcher.fetch(&u, Kind::Profile, Start::Verified).await
+            }));
+        }
+    }
+    for caller in callers {
+        caller.await.unwrap().unwrap();
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(r.transport.peak.load(Ordering::SeqCst), 8);
+    assert_eq!(r.transport.calls().len(), 16);
 }
