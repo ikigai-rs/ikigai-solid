@@ -623,31 +623,101 @@ fn term_bytes(quad: &Quad) -> usize {
 /// A write condition, as `If-Match` or `If-None-Match` carries it.
 enum Condition {
     Any,
-    Tags(Vec<String>),
+    Tags(Vec<EntityTag>),
+}
+
+/// One entity tag of a list: whether it is weak, and its opaque part with its quotes.
+struct EntityTag {
+    weak: bool,
+    opaque: String,
 }
 
 impl Condition {
-    fn parse(value: &str) -> Self {
-        if value.trim() == "*" {
-            return Self::Any;
+    /// RFC 9110, section 13.1.1: `If-Match = "*" / #entity-tag`, and section 8.8.3:
+    /// `entity-tag = [ weak ] opaque-tag`, `opaque-tag = DQUOTE *etagc DQUOTE`,
+    /// `etagc = %x21 / %x23-7E / obs-text`. A comma may be inside a tag, so the list is read
+    /// tag by tag rather than split on commas. `*` inside a list, an unquoted tag and a list
+    /// with no tag are refused.
+    fn parse(arg: &str, value: &str) -> Result<Self> {
+        let malformed = |why: &str| Error::InvalidArgument {
+            name: arg.to_string(),
+            detail: format!("malformed: {why}; send * or a list of quoted entity tags"),
+        };
+        if value.trim_matches([' ', '\t']) == "*" {
+            return Ok(Self::Any);
         }
-        Self::Tags(
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|tag| !tag.is_empty())
-                .map(str::to_string)
-                .collect(),
-        )
+        let bytes = value.as_bytes();
+        let mut tags = Vec::new();
+        let mut i = 0;
+        let skip_ows = |i: &mut usize| {
+            while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t') {
+                *i += 1;
+            }
+        };
+        loop {
+            skip_ows(&mut i);
+            if i == bytes.len() {
+                break;
+            }
+            if bytes[i] == b',' {
+                // RFC 9110, section 5.6.1.2: empty list elements are ignored.
+                i += 1;
+                continue;
+            }
+            let weak = bytes[i..].starts_with(b"W/");
+            if weak {
+                i += 2;
+            }
+            match bytes.get(i) {
+                Some(b'"') => {}
+                Some(b'*') => return Err(malformed("* stands alone, never in a list")),
+                _ => return Err(malformed("an entity tag is quoted")),
+            }
+            let open = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if !(bytes[i] == 0x21 || bytes[i] >= 0x23) || bytes[i] == 0x7F {
+                    return Err(malformed("an entity tag holds a character it may not"));
+                }
+                i += 1;
+            }
+            if i == bytes.len() {
+                return Err(malformed("an entity tag is not closed"));
+            }
+            i += 1;
+            tags.push(EntityTag {
+                weak,
+                opaque: value[open..i].to_string(),
+            });
+            skip_ows(&mut i);
+            match bytes.get(i) {
+                None => break,
+                Some(b',') => i += 1,
+                Some(_) => return Err(malformed("entity tags are separated by commas")),
+            }
+        }
+        if tags.is_empty() {
+            return Err(malformed("the list holds no entity tag"));
+        }
+        Ok(Self::Tags(tags))
     }
 
-    /// Whether the current document matches, by strong comparison (RFC 9110 section 13.1.1
-    /// and 13.1.2 use strong comparison for `If-Match`; a weak tag never matches a write).
-    fn matches(&self, current: Option<&[String]>) -> bool {
+    fn lists_tags(&self) -> bool {
+        matches!(self, Self::Tags(_))
+    }
+
+    /// Whether the current document matches. `If-Match` uses strong comparison (RFC 9110,
+    /// section 13.1.1: "An origin server MUST use the strong comparison function when comparing
+    /// entity tags for If-Match"), so a weak tag never matches. `If-None-Match` uses weak
+    /// comparison (section 13.1.2: "A recipient MUST use the weak comparison function when
+    /// comparing entity tags for If-None-Match"), so `W/"<current>"` matches.
+    fn matches(&self, current: Option<&[String]>, strong: bool) -> bool {
         match (self, current) {
             (_, None) => false,
             (Self::Any, Some(_)) => true,
-            (Self::Tags(tags), Some(current)) => tags.iter().any(|tag| current.contains(tag)),
+            (Self::Tags(tags), Some(current)) => tags
+                .iter()
+                .any(|tag| (!strong || !tag.weak) && current.iter().any(|now| *now == tag.opaque)),
         }
     }
 }
@@ -660,8 +730,14 @@ struct Conditions {
 impl Conditions {
     fn of(inv: &Invocation<'_>) -> Result<Self> {
         Ok(Self {
-            if_match: inv.optional_str(ARG_IF_MATCH)?.map(Condition::parse),
-            if_none_match: inv.optional_str(ARG_IF_NONE_MATCH)?.map(Condition::parse),
+            if_match: inv
+                .optional_str(ARG_IF_MATCH)?
+                .map(|value| Condition::parse(ARG_IF_MATCH, value))
+                .transpose()?,
+            if_none_match: inv
+                .optional_str(ARG_IF_NONE_MATCH)?
+                .map(|value| Condition::parse(ARG_IF_NONE_MATCH, value))
+                .transpose()?,
         })
     }
 
@@ -672,7 +748,7 @@ impl Conditions {
     /// Check against the current document's tags, one per face (`None` when it does not exist).
     fn check(&self, name: &str, current: Option<&[String]>) -> Result<()> {
         if let Some(condition) = &self.if_match {
-            if !condition.matches(current) {
+            if !condition.matches(current, true) {
                 return Err(Error::Conflict(format!(
                     "{name} has changed or does not exist, so the If-Match condition failed; \
                      nothing was written"
@@ -680,7 +756,7 @@ impl Conditions {
             }
         }
         if let Some(condition) = &self.if_none_match {
-            if condition.matches(current) {
+            if condition.matches(current, false) {
                 return Err(Error::Conflict(format!(
                     "{name} matches the If-None-Match condition; nothing was written"
                 )));

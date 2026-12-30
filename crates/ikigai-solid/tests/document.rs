@@ -1153,3 +1153,85 @@ async fn a_small_body_that_expands_past_the_budget_is_refused() {
     // Nothing was written.
     assert!(get(&kernel, &owner, &name, None).await.is_err());
 }
+
+#[tokio::test]
+async fn if_none_match_compares_weakly_and_malformed_conditions_are_refused() {
+    // RFC 9110, section 13.1.2: "A recipient MUST use the weak comparison function when
+    // comparing entity tags for If-None-Match".
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "weak");
+    put(&kernel, &owner, &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    let t = etag(
+        TURTLE,
+        &get(&kernel, &owner, &name, None).await.unwrap().bytes,
+    );
+    for value in [format!("W/{t}"), t.clone(), format!("\"a,b\", W/{t}")] {
+        let refused = put(
+            &kernel,
+            &owner,
+            &name,
+            TURTLE,
+            "",
+            &[("if-none-match", &value)],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(refused, Error::Conflict(_)), "{value}: {refused}");
+    }
+    // A comma inside a quoted tag is part of the tag: `"x, <current>"` is one tag, not two.
+    let inner = format!("\"x, {}", &t[1..]);
+    put(
+        &kernel,
+        &owner,
+        &name,
+        TURTLE,
+        CARD,
+        &[("if-match", &inner)],
+    )
+    .await
+    .unwrap_err();
+    // If-Match stays strong.
+    let refused = put(
+        &kernel,
+        &owner,
+        &name,
+        TURTLE,
+        "",
+        &[("if-match", &format!("W/{t}"))],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(refused, Error::Conflict(_)), "{refused}");
+    // Malformed values are refused, under either name, and nothing is written.
+    for arg in ["if-match", "if-none-match"] {
+        for value in [
+            format!("*, {t}"),
+            format!("{t}, *"),
+            "abc".to_string(),
+            "".to_string(),
+            " , ".to_string(),
+            "\"open".to_string(),
+            format!("{t} {t}"),
+        ] {
+            let refused = put(&kernel, &owner, &name, TURTLE, "", &[(arg, &value)])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&refused, Error::InvalidArgument { name, detail }
+                    if name == arg && detail.starts_with("malformed: ")),
+                "{arg}: {value}: {refused}"
+            );
+        }
+    }
+    assert_eq!(
+        etag(
+            TURTLE,
+            &get(&kernel, &owner, &name, None).await.unwrap().bytes
+        ),
+        t
+    );
+}
