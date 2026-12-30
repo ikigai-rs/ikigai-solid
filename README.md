@@ -20,7 +20,7 @@ It is to come in two parts: a library any ikigai host can mount, and a small ser
 and little else.
 
 The library maps HTTPS addresses to document and access control list (ACL) names and back,
-and serves a pod's RDF documents as an ikigai space. It has no HTTP door yet. See the
+and serves a pod's documents, RDF and stored files, as an ikigai space. It has no HTTP door yet. See the
 [accepted design](https://github.com/ikigai-rs/ikigai-core/blob/main/docs/design/solid-host.md).
 
 ## Pod addresses
@@ -51,8 +51,10 @@ store does not open, the caller is told a fixed sentence and the detail, with th
 the host's log (`tracing`, at error level). Media types are compared without regard to letter
 case.
 
-- **One store per pod.** Each pod's documents live in an ikigai-store store in its own
-  directory, `{root}/{pod_directory(pod)}`, under the root you name. `document::pod_directory`
+- **One store per pod.** Each pod has its own directory, `{root}/{pod_directory(pod)}`, under
+  the root you name. It holds the pod's ikigai-store store in `store/` and its stored files'
+  bytes in `content/`, so copying or deleting one person's data is a file operation on one
+  directory. `document::pod_directory`
   keeps `a-z`, `0-9`, `-`, `_` and `.` and percent-encodes every other byte in upper-case hex,
   so `alice` stays `alice` and `Alice` becomes `%41lice`: two keys are never one directory,
   even on a file system that ignores letter case or normalizes Unicode. A key whose directory
@@ -61,9 +63,10 @@ case.
   `Limits::max_open` stores are open at once (64 by default). Call `Documents::close_idle` on a
   timer if you want idle stores closed between requests. A pod the map does not hold is refused,
   and no directory is made for it.
-- **Faces.** `Source` serves Turtle by default, or JSON-LD with `as=application/ld+json`. `Sink`
-  takes a body in either type, named by `content-type`. Any other type is refused, and so is a
-  body with no type, unless the body is empty. A body is at
+- **Faces.** An RDF document's `Source` serves Turtle by default, or JSON-LD with `as=application/ld+json`. `Sink`
+  takes a body in either type, named by `content-type`. A body of any other type is a stored
+  file (below), except the five RDF types this server does not read, which are refused:
+  N-Triples, N-Quads, RDF/XML, TriG and N3. A body with no type is refused, unless it is empty. An RDF body is at
   most 16 MiB, checked before it is parsed, and JSON-LD may nest at most 64 levels. A JSON-LD
   document's remote context is never fetched: the body is refused instead. A JSON-LD body that
   is not valid JSON (text after it, a number out of range) is refused before it is parsed, and
@@ -88,9 +91,86 @@ case.
   labels they were stored with, so reading it twice gives the same `ETag`. Sending a body with
   `[]` again stores new labels, and so gives a new `ETag`, even when nothing else changed.
 - **Last write.** `Documents::last_modified` gives the time of a document's last write, for a
-  door's `Last-Modified`. Reading a document does not change it.
+  door's `Last-Modified`. Reading a document does not change it. It is the same for RDF
+  documents and stored files.
 
-Containers (folders), stored files such as images, and access lists come in later changes.
+### Stored files
+
+A `Sink` whose `content-type` is neither `text/turtle` nor `application/ld+json` stores the body
+as a file: images, PDFs and anything else. RDF in another type (`application/n-triples`,
+`application/n-quads`, `application/rdf+xml`, `application/trig`, `text/n3`) is refused, because a
+file is served only as its own type and Solid asks for Turtle and JSON-LD of every RDF document.
+
+- **Where.** The bytes go to `{root}/{pod_directory(pod)}/content/{hex}`, where `{hex}` is the
+  64 lower-case hex digits of their BLAKE3 digest. The name never comes from the document's
+  path, so no path can make two files collide, leave the directory, or fold together on a file
+  system that ignores letter case. Two documents with the same bytes share one file, which is
+  removed when neither needs it. Which bytes a document holds, their type and their length are
+  recorded in the pod's store.
+- **One write.** A body is written to `content/incoming/` as it arrives, put on disk, and moved
+  into place whole. The document changes in one store update, which is the commit: a crash or a
+  power cut leaves the old document or the new one. A power cut may undo the last writes, since
+  the store does not wait for the disk; the store is put on disk before any old bytes are
+  removed, so what it undoes to is whole. Replacing RDF with a file, or a file with RDF, leaves
+  nothing of the old one, and a delete removes the bytes. Bytes no record names, which a crash
+  can leave, and half-received bodies are removed when the pod's store next opens. Other names in
+  `content/` are left alone and logged.
+- **Size.** At most 256 MiB (`file::MAX_FILE_BYTES`), counted while the body is read. A longer
+  body is refused at the first chunk past the bound, and nothing of it is kept. A body whose
+  length is known first is refused before the pod's store is opened. The `content` input is
+  declared `reads_body`, so the kernel hands the body over as it is, never collected.
+- **Reading.** A stored file is served only as the type it was stored with. `as` may be that
+  type, `{its type}/*` or `*/*`; any other is refused, naming the type served. Through
+  `Kernel::issue_body` the answer is a body read from disk 64 KiB at a time
+  (`file::CHUNK_BYTES`), with its length, its digest as validator and reads from an offset, so
+  ikigai-web 0.8.2 streams it, with an `ETag` and ranges. `Kernel::issue` reads it whole.
+- **The type.** `content-type` is checked by the `mime` crate. A wildcard (`image/*`) or
+  anything that is not a media type is refused, and so is one over 255 bytes. A body with content and no type is refused,
+  as before.
+- **Uploaded files cannot act as their reader** (the note's decision 23). The door must serve
+  every stored file with `Content-Security-Policy: sandbox` and
+  `X-Content-Type-Options: nosniff` (`file::STORED_FILE_HEADERS`). It takes them from
+  `document::answer_headers(media_type)`, which gives them for every type but the two RDF faces.
+  The type is only the writer's word, so HTML, SVG and XML sent as `text/plain` or `image/png`
+  are covered too.
+- **Tags and conditions.** A stored file's `ETag` is `document::etag(type, bytes)`, the tag
+  ikigai-web 0.8.2 computes from the body's validator. `if-match` and `if-none-match` work as for
+  RDF documents, inside the same store update. A tag-listing condition also needs `read`.
+- **What the caller is told** when the bytes cannot be read or written is a fixed sentence
+  (`file::CONTENT_FAILED`). The detail, with the path, goes to the host's log through `tracing`.
+
+Containers (folders) and access lists come in later changes.
+
+## Solid Protocol 0.12
+
+This server follows [Solid Protocol 0.11.0](https://solidproject.org/TR/2024/protocol-20240512)
+and, on the points the design's decision 22 names, the
+[editor's draft](https://solidproject.org/ED/protocol): "Solid Protocol, Editor's Draft,
+2026-09-09", version 0.12.0, page last modified 2026-10-21, read 2026-12-30. The draft's own
+change log (its appendix A) lists these differences from 0.11.0:
+
+| Change in 0.12.0 | Section | Here |
+|---|---|---|
+| A server MUST send `Last-Modified` on `GET` and `HEAD` | 2.1 | **Follow.** `Documents::last_modified` gives it for RDF documents and stored files. The door (B7) writes the header. |
+| A creator is defined; a server that states one records it with `dcterms:creator` in the description resource | 1.1, 4.3.2 | **Follow.** This server states no creator: the rule applies only to a server that states one. |
+| A server MUST NOT let `PUT` or `PATCH` change creator statements (`409`) | 5.3 | **Follow** when a creator is stated. None is yet. |
+| N3 Patch: blank nodes allowed in insertions, refused in deletions; one blank node not in both insertions and conditions | 5.3.1 | **Follow**, in N3 Patch (B4). |
+| WAC required, ACP optional (was: either or both) | 11, 11.1, 11.2 | **Follow.** WAC only (decision 2). |
+| Clients no longer required to conform to ACP | 11.2 | **Follow.** Nothing to do for a server. |
+| Advice on sensitive information, legal obstacles and creator privacy | 13.1, 13.2 | **Follow.** Advice only. No creator is stated, so none is disclosed. |
+| Broken links, markup and wording | the document | Nothing to do. |
+
+**Who created a file.** This server does not say who created a file or any other document. It
+keeps no creator, and nothing records who wrote or read what.
+
+**Linked Data Notifications.** Both versions, section 6: "A Solid server MUST conform to the
+LDN specification by implementing the Receiver parts to receive notifications and make Inbox
+contents available [LDN]." What already meets it: a JSON-LD body is stored and served as
+`application/ld+json`, so a notification written to a known name is kept and read back. What is
+missing: `POST` to an inbox container with a name the server chooses, and an inbox's listing
+(containers, ledger #5429); the `ldp:inbox` link a sender finds the inbox by, and the answers'
+status and `Location` (the door, B7); and rules that let a sender append to an inbox it cannot
+read (access lists, ledger #5430). So this server is not yet an LDN receiver.
 
 ## Known limits
 
@@ -121,6 +201,14 @@ Containers (folders), stored files such as images, and access lists come in late
   check, which is not public; this one is to be replaced by it once it is published.
 - Documents: a pod key with a byte outside `a-z0-9-_.` now names a percent-encoded directory, so
   an existing directory for such a key must be renamed (see the pull request's upgrade notes).
+- Stored files: a stored file is read with ordinary blocking file reads of 64 KiB on the task
+  that reads the answer, not on a blocking thread. Moving them to one is left for later.
+- Stored files: a sweep of a pod's content store runs when its store opens, under the lock that
+  covers every pod's opening, so a pod with very many files opens more slowly and delays other
+  pods' first requests meanwhile.
+- Stored files: there is no quota yet (build item B8). Each file is bounded, but not the pod.
+- Stored files: on a system other than Unix, a reader that opened a file before it was deleted
+  is not promised the whole of it.
 - Documents: a write's time is kept to the millisecond. Two writes in the same millisecond have
   the same last-write time.
 - The real transport states no expiry: a `Cache-Control` reader belongs in ikigai-http, which has

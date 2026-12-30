@@ -1,4 +1,5 @@
-//! The document mount (build item B2, part 1): RDF documents in one store per pod.
+//! The document mount (build item B2, part 1): RDF documents in one store per pod. Stored
+//! files (part 2) are in tests/file.rs.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -238,10 +239,17 @@ async fn other_faces_and_body_types_are_refused() {
         .await
         .unwrap();
 
-    let refused = put(&kernel, &owner, &name, "text/html", "<p>hi</p>", &[])
+    // A body of any other type is a stored file (tests/file.rs); one with no real type is
+    // refused, and the document stays as it was.
+    let refused = put(&kernel, &owner, &name, "text/*", "<p>hi</p>", &[])
         .await
         .unwrap_err();
-    assert!(refused.to_string().contains("unsupported: a document is written as text/turtle or application/ld+json, not text/html"), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("malformed: text/* is not a media type a file can be stored as"),
+        "{refused}"
+    );
 
     // Solid Protocol 0.11.0, section 2.1: "Server MUST reject PUT, POST, and PATCH requests
     // that contain content but lack the Content-Type header field, with a status code of 400."
@@ -975,6 +983,16 @@ fn the_space_passes_ikigai_conformance() {
             &[],
         ))
         .unwrap();
+    runtime
+        .block_on(put(
+            &kernel,
+            &Capability::root(),
+            &doc("alice", "photo"),
+            "image/png",
+            "not really a png",
+            &[],
+        ))
+        .unwrap();
     let at = |verb: Verb, path: &str| {
         Fixture::new("solid-document", verb)
             .binding("pod", "alice")
@@ -988,6 +1006,13 @@ fn the_space_passes_ikigai_conformance() {
                 .arg("content-type", TURTLE),
         )
         .fixture(at(Verb::Delete, "card"))
+        // A stored file (build item B2, part 2): written, then read as its own type.
+        .fixture(
+            at(Verb::Sink, "photo")
+                .arg("content", "not really a png")
+                .arg("content-type", "image/png"),
+        )
+        .fixture(at(Verb::Source, "photo"))
         .body_space(documents.space())
         .live("solid-document")
         .run_blocking(&kernel);
@@ -1048,9 +1073,9 @@ async fn document_sentences_are_plain_words() {
                 .to_string(),
         ),
         (
-            said(put(&kernel, &owner, &name, "image/png", "x", &[]).await),
-            "invalid argument `content-type`: unsupported: a document is written as text/turtle \
-             or application/ld+json, not image/png"
+            said(put(&kernel, &owner, &name, "image/*", "x", &[]).await),
+            "invalid argument `content-type`: malformed: image/* is not a media type a file can \
+             be stored as; say the body's type, for example image/png"
                 .to_string(),
         ),
         (
@@ -1059,8 +1084,8 @@ async fn document_sentences_are_plain_words() {
                     .issue(arg(request(Verb::Sink, &name), "content", CARD), &owner)
                     .await,
             ),
-            "invalid argument `content-type`: missing: say the body's type, text/turtle or \
-             application/ld+json"
+            "invalid argument `content-type`: missing: say the body's type: text/turtle or \
+             application/ld+json for RDF, or the file's own type"
                 .to_string(),
         ),
         (

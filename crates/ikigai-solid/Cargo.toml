@@ -39,6 +39,14 @@ async-trait = "0.1.92"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "http2"] }
 # Limits, timeouts and the system resolver; 1.53 is ikigai-cli's line.
 tokio = { version = "1.53", features = ["sync", "time", "net", "rt"] }
+# A stored file's bytes are served as a stream (`stream::unfold`) and read from an upload as one
+# (`StreamExt`); 0.3.34 is in ikigai-core's graph.
+futures-util = "0.3.34"
+# A stored file's media type is checked by the vetted parser, never by one written here.
+mime = "0.3.17"
+# A body is staged in a file of its own in the pod's `content/incoming/` and moved into place
+# whole (`NamedTempFile::persist`).
+tempfile = "3"
 # Addresses and redirect targets, parsed by the vetted crate. 2.5.9 is in ikigai-cli's graph.
 url = "2.5.9"
 
