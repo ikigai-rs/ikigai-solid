@@ -895,10 +895,10 @@ impl Inner {
             if Instant::now() >= deadline {
                 return Err(FetchError::TimedOut(url.clone()));
             }
-            // The first checked addresses in order, the next only when one cannot be reached. Each
-            // has an equal share of the time left to connect; running out of it is a failed
-            // connection.
-            let tries: Vec<SocketAddr> = addresses
+            // The first checked addresses, IPv6 and IPv4 taking turns, the next only when one
+            // cannot be reached. Each has an equal share of the time left to connect; running out
+            // of it is a failed connection.
+            let tries: Vec<SocketAddr> = alternate(addresses)
                 .into_iter()
                 .take(self.limits.max_addresses)
                 .collect();
@@ -1028,6 +1028,24 @@ impl Inner {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// `addresses` with IPv6 and IPv4 taking turns, from the family of the first, each family in
+/// the resolver's order; the rest of the longer family follows. So a name with many unreachable
+/// addresses of one family still has one of the other tried.
+fn alternate(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let first_v6 = addresses.first().is_some_and(SocketAddr::is_ipv6);
+    let mut out = Vec::with_capacity(addresses.len());
+    let (first, second): (Vec<_>, Vec<_>) =
+        addresses.into_iter().partition(|a| a.is_ipv6() == first_v6);
+    let (mut a, mut b) = (first.into_iter(), second.into_iter());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => break,
+            (x, y) => out.extend(x.into_iter().chain(y)),
+        }
+    }
+    out
 }
 
 /// `url` without its fragment (`card#me` and `card` are one document), refused when it carries
