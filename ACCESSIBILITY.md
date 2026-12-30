@@ -98,6 +98,8 @@ DNS and certificate setup are outside the library.
   - `unsupported: a document is written as text/turtle or application/ld+json, not {type}`
   - `missing: say the body's type, text/turtle or application/ld+json`
   - `unreadable: the body is not valid RDF: {the parser's detail}` (the start is pinned)
+  - `unreadable: the body is not valid JSON: {serde_json's detail}` (the start is pinned), for a
+    JSON-LD body that is refused before the parser sees it
   - `unsupported: a document holds one graph, and this body names another`
   - `unsupported: this body cannot be served as application/ld+json: {the writer's detail}` (the
     start is pinned)
@@ -107,6 +109,9 @@ DNS and certificate setup are outside the library.
     nothing was written`
   - `a document may take at most 67108864 bytes once read, and this body takes more; nothing was
     written`
+  - `a document's declarations may hold at most 67108864 bytes once resolved, and this body's
+    {count} declarations of {bytes} address bytes could hold more; nothing was written` (the
+    start and the end are pinned)
   - `malformed: {why}; send * or a list of quoted entity tags`, where `{why}` is one of "* stands
     alone, never in a list", "an entity tag is quoted", "an entity tag holds a character it may
     not", "an entity tag is not closed", "entity tags are separated by commas", "the list holds
@@ -211,6 +216,8 @@ output people read.
 - 2026-12-30: the sentence for a fetch that found no place among those running, which does not
   blame the address it never asked.
 - 2026-12-30: the document mount's answers and refusals (build item B2, part 1).
+- 2026-12-30: two refusals of the document mount's third round: a JSON-LD body that is not valid
+  JSON, and declarations that could hold more than 64 MiB.
 
 ## References
 

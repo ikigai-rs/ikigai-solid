@@ -65,7 +65,14 @@ case.
   takes a body in either type, named by `content-type`. Any other type is refused, and so is a
   body with no type, unless the body is empty. A body is at
   most 16 MiB, checked before it is parsed, and JSON-LD may nest at most 64 levels. A JSON-LD
-  document's remote context is never fetched: the body is refused instead.
+  document's remote context is never fetched: the body is refused instead. A JSON-LD body that
+  is not valid JSON (text after it, a number out of range) is refused before it is parsed, and
+  its contexts may define at most 768 terms in total, each term counted every time it is
+  written. In both types, the number of declarations (prefixes and bases in Turtle; terms,
+  `@vocab` and `@base` in JSON-LD contexts) times the bytes of their addresses, the document's
+  own address included, may be at most 64 MiB, checked before the parse. 200 ordinary
+  prefixes or 700 ordinary terms are far below it. A read ignores `if-match` and
+  `if-none-match`.
 - **Who may.** A request needs the scopes of the region that governs the document, for example
   `urn:cap:solid:read:inherited:urn:solid:document:pod:alice:path:`. Until access lists are
   read, a pod's root container governs every document in it. Reading needs `read`. Replacing

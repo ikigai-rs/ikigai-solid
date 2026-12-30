@@ -1181,6 +1181,36 @@ async fn document_sentences_are_plain_words() {
             .starts_with("invalid argument `content`: unreadable: the body is not valid RDF: "),
         "{unreadable}"
     );
+    let unreadable = said(put(&kernel, &owner, &name, JSON_LD, "{} x", &[]).await);
+    assert!(
+        unreadable
+            .starts_with("invalid argument `content`: unreadable: the body is not valid JSON: "),
+        "{unreadable}"
+    );
+    let declared = said(
+        put(
+            &kernel,
+            &owner,
+            &name,
+            TURTLE,
+            &format!(
+                "@base <http://example.org/{}/> .\n{}",
+                "a".repeat(8_000),
+                (0..9_000)
+                    .map(|i| format!("@prefix p{i}: <> .\n"))
+                    .collect::<String>()
+            ),
+            &[],
+        )
+        .await,
+    );
+    assert!(
+        declared.starts_with(
+            "over budget: a document's declarations may hold at most 67108864 bytes once \
+             resolved, and this body's 9001 declarations of "
+        ) && declared.ends_with(" address bytes could hold more; nothing was written"),
+        "{declared}"
+    );
     for (value, why) in [
         ("*, \"a\"", "* stands alone, never in a list"),
         ("abc", "an entity tag is quoted"),

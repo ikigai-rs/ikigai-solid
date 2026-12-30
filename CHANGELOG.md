@@ -16,6 +16,13 @@ the release that carries it.
   (`Documents::last_modified`). A container is refused for now. Its sentences are listed in
   `ACCESSIBILITY.md`. New dependencies: ikigai-core, ikigai-store (RocksDB), ikigai-rdf,
   ikigai-jsonld, oxrdf, oxrdfio.
+- The document mount's third round (bounds): a JSON-LD body that serde_json cannot read (text
+  after it, a number out of range) is refused as unreadable before the parser sees it; context
+  terms are counted as the body is read, so a repeated `@context`, a repeated term, a repeated
+  member and a key written with escapes all count; a body whose declarations (Turtle prefixes
+  and bases, JSON-LD context terms) times the bytes of their addresses pass 64 MiB is refused
+  before the parse (`document::MAX_DECLARED_BYTES`); a read no longer parses `if-match` and
+  `if-none-match`, so a malformed one does not refuse it. New dependency: serde.
 - The document mount's second round (bounds): a JSON-LD body whose contexts define more than 768
   terms in total is refused before the parse (a chain of terms overflowed the parser's stack); a
   body that takes more than 64 MiB once read (term bytes plus 192 per triple) is refused while it

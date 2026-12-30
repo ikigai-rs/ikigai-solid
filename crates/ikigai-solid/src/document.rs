@@ -59,7 +59,11 @@ pub const DOCUMENT_PREFIX: &str = "urn:solid:document:pod:";
 pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
 
 /// The most terms a JSON-LD body's contexts may define in total, scoped contexts included.
-/// Checked before the parse.
+/// Checked before the parse, while serde_json reads the body: each key of a context counts
+/// every time it is written, so a repeated `@context`, a repeated term and a repeated member
+/// that holds a context all count, and `"\u0040context"` is `@context`. A body serde_json
+/// cannot read is refused there and never reaches the parser, which reads as it goes and would
+/// expand a context before it reached a later error.
 ///
 /// oxjsonld expands a term whose IRI starts with another term by expanding that term first, one
 /// recursion per link, so `{"t0":"t1:x","t1":"t2:x",…}` (two levels deep, which the nesting
