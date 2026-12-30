@@ -20,7 +20,7 @@ Adapted from the [ACCESSIBILITY.md template](https://github.com/mgifford/ACCESSI
 | Private channel | [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-solid/security/advisories/new), for anything security-sensitive |
 | Target | WCAG 2.2 Level AA, for any page or terminal that presents this output |
 | Status | Evaluation in progress. No conformance claim. |
-| Last reviewed | 2026-12-29 |
+| Last reviewed | 2026-12-30 |
 | Next review | when the host first serves the fetcher's public sentence (build item B6), or when a face, a description or another configuration error arrives |
 
 ## Commitment
@@ -77,6 +77,36 @@ DNS and certificate setup are outside the library.
   The numbers are read from the fetcher's `Limits`. Every sentence is pinned exactly by the same
   test. `FetchError`'s `Debug` form carries the same detail, so it is for the log too.
 
+- **The document mount's answers** (`ikigai_solid::document`). The kernel puts the kind of
+  answer first ("denied:", "not found:", "conflict:", "unsupported:", "over budget:", "invalid
+  argument `name`:"), and the mount's sentence names what it is about. Each is pinned exactly by
+  `document_sentences_are_plain_words` in `crates/ikigai-solid/tests/document.rs`, except the
+  parser's own detail after "the body is not valid RDF:" and the store's failure, which are not
+  pinned:
+  - `created {name}`, `replaced {name}`, `deleted {name}`
+  - `{name} needs {read, append or write} access, which this request does not have` (the same
+    words whether the document exists or not)
+  - `{name} names no document this server serves`
+  - `{name} does not exist`
+  - `{name} is a container, and containers are not served yet (ledger #5429)`
+  - `not acceptable: {type} is not served; a document is served as text/turtle or
+    application/ld+json`
+  - `unsupported: a document is written as text/turtle or application/ld+json, not {type}`
+  - `missing: say the body's type, text/turtle or application/ld+json`
+  - `unreadable: the body is not valid RDF: {the parser's detail}`
+  - `unsupported: a document holds one graph, and this body names another`
+  - `a document may hold at most 16777216 bytes, and this body has at least {size}; nothing was
+    written`
+  - `{name} has changed or does not exist, so the If-Match condition failed; nothing was
+    written`
+  - `{name} matches the If-None-Match condition; nothing was written`
+  - `all {count} open pod stores are in use; try again shortly`
+  - `a document answers Source, Sink and Delete, not {verb}`
+  - `the pod's store failed: {the store's detail}`
+
+  The endpoint's description (its title and summaries) is help a client may show. The
+  sentences name a document by its `urn:solid:` name. The door will put the address in its place.
+
 Still to come, each listed here with its form and its test when it arrives:
 
 - the sentences that refuse (an access rule it will not store, a sign-in it does not accept, a
@@ -108,7 +138,7 @@ and not yet served. None has been reviewed with a screen reader.
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
-| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`, run by `cargo test` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; run by `cargo test` |
 | Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
 | Text faces read by a screen reader | Blocked | no face exists yet; no screen-reader session has been run |
 
@@ -152,6 +182,7 @@ output people read.
   or password is refused with the existing sentence, without repeating them.
 - 2026-12-30: the sentence for a fetch that found no place among those running, which does not
   blame the address it never asked.
+- 2026-12-30: the document mount's answers and refusals (build item B2, part 1).
 
 ## References
 

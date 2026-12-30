@@ -5,6 +5,17 @@ the release that carries it.
 
 ## Unreleased
 
+- A pod's RDF documents (`ikigai_solid::document`, build item B2, part 1): `Source`, `Sink` and
+  `Delete` on `urn:solid:document:pod:{pod}:path:{path}`, one named graph per document and one
+  ikigai-store store per pod in `{root}/{pod}`, opened on demand and closed when idle, at most 64
+  open by default (`Limits`). Turtle (the default) and JSON-LD faces and bodies; a body over 16
+  MiB or JSON-LD nested past 64 is refused before parsing, and a remote JSON-LD context is never
+  fetched. The scopes are `urn:cap:solid:{mode}:inherited:{container}`, governed by the pod's
+  root container until access lists arrive. `if-match` and `if-none-match` are checked in the
+  same store update as the write. The last write time is kept for `Last-Modified`
+  (`Documents::last_modified`). A container is refused for now. Its sentences are listed in
+  `ACCESSIBILITY.md`. New dependencies: ikigai-core, ikigai-store (RocksDB), ikigai-rdf,
+  ikigai-jsonld, oxrdf, oxrdfio.
 - The outbound fetcher's fourth round: a verified fetch that ran out of time waiting for a place
   fails with the new `FetchError::NoPlace`, which is not kept, so the next request for that
   address is fetched instead of refused for 60 seconds, and the operator's sentence no longer

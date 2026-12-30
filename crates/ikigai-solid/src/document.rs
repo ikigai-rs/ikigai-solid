@@ -132,8 +132,11 @@ pub fn governing_region(pod: &str, _name: &str) -> Region {
     Region::Inherited(format!("{DOCUMENT_PREFIX}{pod}:path:"))
 }
 
-/// Whether `capability` grants `mode` on `region`. Write includes Append (WAC 1.0: "`acl:Write`
-/// ... includes `acl:Append`" is how the note states it, section 2).
+/// Whether `capability` grants `mode` on `region`. Write includes Append: Web Access Control
+/// 1.0.0, section 5.3, "When a request requires an access mode (acl:mode) which is a limitation
+/// of another access mode, then access is granted if either mode is allowed by an
+/// Authorization. For example, when a request requires acl:Append, then access will be granted
+/// to agents having acl:Write."
 pub fn permits(capability: &Capability, mode: Mode, region: &Region) -> bool {
     capability.allows(&region.scope(mode))
         || (mode == Mode::Append && capability.allows(&region.scope(Mode::Write)))
@@ -717,16 +720,20 @@ impl DocumentEndpoint {
         target: &Target,
         base: &str,
     ) -> Result<Representation> {
-        // Solid Protocol 0.11.0, section 5.2: "Servers MUST reject PUT, POST and PATCH requests
-        // without the Content-Type header with a status code of 400."
-        let content_type = inv
-            .optional_str(ARG_CONTENT_TYPE)?
-            .ok_or_else(|| Error::InvalidArgument {
-                name: ARG_CONTENT_TYPE.to_string(),
-                detail: format!("missing: say the body's type, {TURTLE} or {JSON_LD}"),
-            })?
-            .to_string();
         let body = Self::body(inv).await?;
+        // Solid Protocol 0.11.0, section 2.1: "Server MUST reject PUT, POST, and PATCH requests
+        // that contain content but lack the Content-Type header field, with a status code of
+        // 400." A request with no content and no type writes an empty document.
+        let content_type = match inv.optional_str(ARG_CONTENT_TYPE)? {
+            Some(content_type) => content_type.to_string(),
+            None if body.is_empty() => TURTLE.to_string(),
+            None => {
+                return Err(Error::InvalidArgument {
+                    name: ARG_CONTENT_TYPE.to_string(),
+                    detail: format!("missing: say the body's type, {TURTLE} or {JSON_LD}"),
+                })
+            }
+        };
         let triples = parse(&body, &content_type, base)?;
         let conditions = Conditions::of(inv)?;
         let pod = self.0.pod(&target.pod)?;

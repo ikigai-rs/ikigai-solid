@@ -117,6 +117,10 @@ const CARD: &str = "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n<#me> foaf:nam
 
 #[tokio::test]
 async fn turtle_round_trips_and_is_served_in_both_faces() {
+    // Solid Protocol 0.11.0, section 5.5: "When a server creates an RDF source [RDF11-CONCEPTS]
+    // on HTTP PUT, POST, or PATCH requests, the server MUST satisfy GET requests on this
+    // resource when the field value of the Accept header field requests a representation in
+    // text/turtle or application/ld+json".
     let dir = tempfile::tempdir().unwrap();
     let (_, kernel) = mount(dir.path());
     let owner = Capability::root();
@@ -238,10 +242,15 @@ async fn other_faces_and_body_types_are_refused() {
         .unwrap_err();
     assert!(refused.to_string().contains("unsupported: a document is written as text/turtle or application/ld+json, not text/html"), "{refused}");
 
-    // Solid Protocol 0.11.0, section 5.2: "Servers MUST reject PUT, POST and PATCH requests
-    // without the Content-Type header with a status code of 400."
+    // Solid Protocol 0.11.0, section 2.1: "Server MUST reject PUT, POST, and PATCH requests
+    // that contain content but lack the Content-Type header field, with a status code of 400."
     let req = arg(request(Verb::Sink, &name), "content", CARD);
     let refused = kernel.issue(req, &owner).await.unwrap_err();
+    // With no content, there is nothing to refuse: the document is written empty.
+    let empty = doc("alice", "no-type");
+    let req = arg(request(Verb::Sink, &empty), "content", "");
+    kernel.issue(req, &owner).await.unwrap();
+    assert_eq!(text(&get(&kernel, &owner, &empty, None).await.unwrap()), "");
     assert!(
         matches!(refused, Error::InvalidArgument { ref name, .. } if name == "content-type"),
         "{refused}"
@@ -323,10 +332,11 @@ async fn who_may_read_replace_create_and_delete() {
     let fresh = doc("alice", "fresh");
     let denied = |r: Result<Representation, Error>| matches!(r, Err(Error::Denied(_)));
 
-    // Creating needs Append on the container and Write on the document (WAC 1.0.0: "Creating
-    // a new resource requires acl:Append and/or acl:Write access to the container as well as
-    // acl:Write access to the (new) resource"). Both are governed by the root for now, so
-    // Append alone creates nothing.
+    // Creating needs Append on the container and Write on the document: Web Access Control
+    // 1.0.0, section 5.3.1, a note: "Creating a new resource requires acl:Append and/or
+    // acl:Write access to the container as well as acl:Write access to the (new) resource."
+    // And "Replacing an existing resource requires only acl:Write access to the resource
+    // itself." Both are governed by the root for now, so Append alone creates nothing.
     assert!(denied(
         put(&kernel, &alice(&[Mode::Append]), &name, TURTLE, CARD, &[]).await
     ));
@@ -363,7 +373,9 @@ async fn who_may_read_replace_create_and_delete() {
         .await
         .unwrap();
 
-    // Write on the document with Append on its container creates: only the inherited
+    // Write includes Append: Web Access Control 1.0.0, section 5.3, "For example, when a
+    // request requires acl:Append, then access will be granted to agents having acl:Write."
+    // (The Write-only caller above created a document.) Only the inherited
     // region of the root is consulted, so an `own` grant on the root does nothing here.
     let own_only = Capability::scoped([Region::Own(ALICE_ROOT.into()).scope(Mode::Write)]);
     assert!(denied(
@@ -818,4 +830,147 @@ fn the_space_passes_ikigai_conformance() {
         .run_blocking(&kernel);
     println!("{report}");
     report.assert_clean();
+}
+
+/// Every sentence the mount answers with, exactly, as `ACCESSIBILITY.md` lists them.
+#[tokio::test]
+async fn document_sentences_are_plain_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "words");
+    let said = |r: Result<Representation, Error>| match r {
+        Ok(repr) => text(&repr),
+        Err(e) => e.to_string(),
+    };
+    let pairs = [
+        (
+            said(put(&kernel, &owner, &name, TURTLE, CARD, &[]).await),
+            format!("created {name}"),
+        ),
+        (
+            said(put(&kernel, &owner, &name, TURTLE, CARD, &[]).await),
+            format!("replaced {name}"),
+        ),
+        (
+            // Every scope of alice, on bob: the mount's own rule refuses it.
+            said(
+                put(
+                    &kernel,
+                    &alice_all(),
+                    &doc("bob", "words"),
+                    TURTLE,
+                    CARD,
+                    &[],
+                )
+                .await,
+            ),
+            "denied: urn:solid:document:pod:bob:path:words needs write access, which this \
+             request does not have"
+                .to_string(),
+        ),
+        (
+            said(get(&kernel, &owner, &doc("carol", "x"), None).await),
+            "not found: urn:solid:document:pod:carol:path:x names no document this server serves"
+                .to_string(),
+        ),
+        (
+            said(get(&kernel, &owner, &doc("alice", "absent"), None).await),
+            "not found: urn:solid:document:pod:alice:path:absent does not exist".to_string(),
+        ),
+        (
+            said(get(&kernel, &owner, &name, Some("text/html")).await),
+            "invalid argument `as`: not acceptable: text/html is not served; a document is \
+             served as text/turtle or application/ld+json"
+                .to_string(),
+        ),
+        (
+            said(put(&kernel, &owner, &name, "image/png", "x", &[]).await),
+            "invalid argument `content-type`: unsupported: a document is written as text/turtle \
+             or application/ld+json, not image/png"
+                .to_string(),
+        ),
+        (
+            said(
+                kernel
+                    .issue(arg(request(Verb::Sink, &name), "content", CARD), &owner)
+                    .await,
+            ),
+            "invalid argument `content-type`: missing: say the body's type, text/turtle or \
+             application/ld+json"
+                .to_string(),
+        ),
+        (
+            said(
+                put(
+                    &kernel,
+                    &owner,
+                    &name,
+                    JSON_LD,
+                    r#"{"@id":"urn:x:g","@graph":[{"@id":"urn:x:s","urn:x:p":"o"}]}"#,
+                    &[],
+                )
+                .await,
+            ),
+            "invalid argument `content`: unsupported: a document holds one graph, and this body \
+             names another"
+                .to_string(),
+        ),
+        (
+            said(
+                put(
+                    &kernel,
+                    &owner,
+                    &name,
+                    TURTLE,
+                    CARD,
+                    &[("if-match", "\"x\"")],
+                )
+                .await,
+            ),
+            format!(
+                "conflict: {name} has changed or does not exist, so the If-Match condition \
+                 failed; nothing was written"
+            ),
+        ),
+        (
+            said(
+                put(
+                    &kernel,
+                    &owner,
+                    &name,
+                    TURTLE,
+                    CARD,
+                    &[("if-none-match", "*")],
+                )
+                .await,
+            ),
+            format!("conflict: {name} matches the If-None-Match condition; nothing was written"),
+        ),
+        (
+            said(put(&kernel, &owner, &doc("alice", "box/"), TURTLE, CARD, &[]).await),
+            "unsupported: urn:solid:document:pod:alice:path:box/ is a container, and containers \
+             are not served yet (ledger #5429)"
+                .to_string(),
+        ),
+        (
+            said(delete(&kernel, &owner, &name, &[]).await),
+            format!("deleted {name}"),
+        ),
+    ];
+    for (said, expected) in pairs {
+        assert_eq!(said, expected);
+    }
+    let unreadable = said(put(&kernel, &owner, &name, TURTLE, "not turtle", &[]).await);
+    assert!(
+        unreadable
+            .starts_with("invalid argument `content`: unreadable: the body is not valid RDF: "),
+        "{unreadable}"
+    );
+    let large = "x".repeat(MAX_DOCUMENT_BYTES + 1);
+    assert_eq!(
+        said(put(&kernel, &owner, &name, TURTLE, &large, &[]).await),
+        "over budget: a document may hold at most 16777216 bytes, and this body has at least \
+         16777217; nothing was written"
+    );
 }
