@@ -1844,3 +1844,240 @@ async fn an_issuer_with_a_user_name_or_password_is_refused_before_the_policy() {
     assert!(policy.0.lock().unwrap().is_empty());
     assert!(transport.calls().is_empty());
 }
+
+// ---- Third round: rules no test held ----
+
+#[tokio::test]
+async fn one_fetch_at_a_time_per_issuer_for_two_different_addresses() {
+    let gate = Arc::new(Semaphore::new(0));
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    }
+    .ok(
+        "https://idp.example/.well-known/openid-configuration",
+        "{}",
+        DAY,
+    )
+    .ok("https://idp.example/jwks", "keys", DAY);
+    let r = Arc::new(rig(resolver, transport));
+    let mut running = Vec::new();
+    for (path, kind) in [
+        (".well-known/openid-configuration", Kind::Discovery),
+        ("jwks", Kind::KeySet),
+    ] {
+        let r = r.clone();
+        running.push(tokio::spawn(async move {
+            let issuer = url("https://idp.example/");
+            let u = url(&format!("https://idp.example/{path}"));
+            r.fetcher
+                .fetch(&u, kind, Start::Unauthenticated { issuer: &issuer })
+                .await
+        }));
+    }
+    while r.transport.calls().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(r.transport.calls().len(), 1, "the second address waits");
+    gate.add_permits(10);
+    for task in running {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(r.transport.calls().len(), 2);
+    assert_eq!(r.transport.peak.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_request_checks_again_that_its_issuer_failed() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        delay: Some(Duration::from_secs(1)),
+        ..Default::default()
+    }
+    .status("https://idp.example/.well-known/openid-configuration", 500)
+    .ok("https://idp.example/jwks", "keys", DAY);
+    let r = Arc::new(rig(resolver, transport));
+    let idp = url("https://idp.example/");
+    let failing = {
+        let r = r.clone();
+        tokio::spawn(async move {
+            let issuer = url("https://idp.example/");
+            let u = url("https://idp.example/.well-known/openid-configuration");
+            r.fetcher
+                .fetch(
+                    &u,
+                    Kind::Discovery,
+                    Start::Unauthenticated { issuer: &issuer },
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Queued behind the discovery fetch, which then fails.
+    let jwks = url("https://idp.example/jwks");
+    assert_eq!(
+        r.fetcher
+            .fetch(&jwks, Kind::KeySet, Start::Unauthenticated { issuer: &idp })
+            .await,
+        Err(FetchError::IssuerFailedRecently(idp.clone()))
+    );
+    failing.await.unwrap().unwrap_err();
+    assert_eq!(r.transport.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_an_issuers_place_is_limited_to_5_seconds() {
+    // Each fetch takes 4.9 seconds. The second request gets the issuer's place after 4.8
+    // seconds of waiting; the third has waited 5 seconds before the second is done.
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let mut transport = StubTransport {
+        delay: Some(Duration::from_millis(4900)),
+        ..Default::default()
+    };
+    for path in ["discovery", "jwks", "jwks2"] {
+        transport = transport.ok(&format!("https://idp.example/{path}"), "{}", DAY);
+    }
+    let r = Arc::new(rig(resolver, transport));
+    let mut running = Vec::new();
+    for (path, kind) in [
+        ("discovery", Kind::Discovery),
+        ("jwks", Kind::KeySet),
+        ("jwks2", Kind::KeySet),
+    ] {
+        let r = r.clone();
+        running.push(tokio::spawn(async move {
+            let issuer = url("https://idp.example/");
+            let u = url(&format!("https://idp.example/{path}"));
+            r.fetcher
+                .fetch(&u, kind, Start::Unauthenticated { issuer: &issuer })
+                .await
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let results: Vec<_> = futures_join(running).await;
+    assert!(results[0].is_ok() && results[1].is_ok(), "{results:?}");
+    assert_eq!(
+        results[2],
+        Err(FetchError::TimedOut(url("https://idp.example/jwks2")))
+    );
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(r.transport.calls().len(), 2);
+}
+
+async fn futures_join<T>(tasks: Vec<tokio::task::JoinHandle<T>>) -> Vec<T> {
+    let mut out = Vec::new();
+    for task in tasks {
+        out.push(task.await.unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_system_resolver_returns_every_address() {
+    let found = ikigai_solid::fetch::SystemResolver
+        .lookup("localhost", 443)
+        .await
+        .unwrap();
+    let system: Vec<IpAddr> = tokio::net::lookup_host(("localhost", 443))
+        .await
+        .unwrap()
+        .map(|a| a.ip())
+        .collect();
+    assert_eq!(found, system);
+    // Here and on the CI runners `localhost` is both 127.0.0.1 and ::1.
+    assert!(found.len() >= 2, "{found:?}");
+}
+
+#[tokio::test]
+async fn a_password_with_no_user_name_is_refused() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default().ok("https://pub.example/card", "profile", DAY);
+    let r = rig(resolver, transport);
+    let given = url("https://:hunter2@pub.example/card");
+    assert_eq!(given.username(), "");
+    let err = r
+        .fetcher
+        .fetch(&given, Kind::Profile, Start::Verified)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        FetchError::Credentials(url("https://pub.example/card"))
+    );
+    assert!(!format!("{err:?}").contains("hunter2"));
+    assert!(r.transport.calls().is_empty());
+}
+
+#[tokio::test]
+async fn only_a_failed_connection_moves_to_the_next_address() {
+    let first = SocketAddr::new(ip(PUBLIC), 443);
+    for (failure, expected) in [
+        (TransportError::TooLarge, "too large"),
+        (TransportError::TimedOut, "timed out"),
+    ] {
+        let resolver = StubResolver::default().with("dual.example", &[&[PUBLIC, PUBLIC_2]]);
+        let transport = StubTransport {
+            fail_at: vec![(first, failure)],
+            ..Default::default()
+        }
+        .ok("https://dual.example/card", "profile", DAY);
+        let r = rig(resolver, transport);
+        let card = url("https://dual.example/card");
+        let got = r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await;
+        assert!(got.is_err(), "{expected}: {got:?}");
+        assert_eq!(r.transport.calls().len(), 1, "{expected}");
+    }
+    // An answer, even a failed status, is the answer.
+    let resolver = StubResolver::default().with("dual.example", &[&[PUBLIC, PUBLIC_2]]);
+    let transport = StubTransport::default().status("https://dual.example/card", 503);
+    let r = rig(resolver, transport);
+    let card = url("https://dual.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await,
+        Err(FetchError::Status(card.clone(), 503))
+    );
+    assert_eq!(r.transport.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_goes_away_still_leaves_its_failure_recorded() {
+    let gate = Arc::new(Semaphore::new(0));
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    }
+    .status("https://idp.example/.well-known/openid-configuration", 500);
+    let r = rig(resolver, transport);
+    let idp = url("https://idp.example/");
+    let start = Start::Unauthenticated { issuer: &idp };
+    let discovery = url("https://idp.example/.well-known/openid-configuration");
+    let left = tokio::time::timeout(
+        Duration::from_millis(1),
+        r.fetcher.fetch(&discovery, Kind::Discovery, start),
+    )
+    .await;
+    assert!(left.is_err(), "the caller left first");
+    gate.add_permits(10);
+    while r.transport.running.load(Ordering::SeqCst) > 0 || r.transport.calls().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    // The address's failure and its issuer's are both kept.
+    assert_eq!(
+        r.fetcher.fetch(&discovery, Kind::Discovery, start).await,
+        Err(FetchError::Status(discovery.clone(), 500))
+    );
+    let jwks = url("https://idp.example/jwks");
+    assert_eq!(
+        r.fetcher.fetch(&jwks, Kind::KeySet, start).await,
+        Err(FetchError::IssuerFailedRecently(idp.clone()))
+    );
+    assert_eq!(r.transport.calls().len(), 1);
+}
