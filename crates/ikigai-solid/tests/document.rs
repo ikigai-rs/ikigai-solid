@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
 use ikigai_solid::document::{
-    etag, Documents, Limits, Mode, Region, JSON_LD, MAX_CONTEXT_TERMS, MAX_DOCUMENT_BYTES, TURTLE,
+    etag, Documents, Limits, Mode, Region, JSON_LD, MAX_CONTEXT_TERMS, MAX_DECLARED_BYTES,
+    MAX_DOCUMENT_BYTES, TURTLE,
 };
 use ikigai_solid::NameMap;
 
@@ -592,6 +593,72 @@ async fn context_chain_child() {
         .await
         .unwrap_err();
     assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+    // The parser reads as it goes, so it expands a context before it reaches a later error.
+    // A body serde_json cannot read is refused as unreadable and never reaches the parser,
+    // and the terms are counted as they are read, so a repeated key counts each time.
+    let chain = context_chain(20_000);
+    let inner = chain
+        .strip_prefix("{\"@context\":")
+        .and_then(|rest| rest.split_once(",\"@id\"").map(|(context, _)| context))
+        .unwrap()
+        .to_string();
+    let unreadable = [
+        // Text after the body.
+        format!("{chain} x"),
+        // A number serde_json refuses.
+        format!("{{\"@context\":{inner},\"t0\":1e999}}"),
+    ];
+    for body in &unreadable {
+        let refused = put(&kernel, &owner, &name, JSON_LD, body, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, Error::InvalidArgument { name, detail }
+                if name == "content" && detail.starts_with("unreadable: the body is not valid JSON")),
+            "{refused}"
+        );
+    }
+    let over = [
+        // Two contexts in one object: the parser uses the first, a map keeps the last.
+        (20_000, format!("{{\"@context\":{inner},\"@context\":{{}},\"t0\":\"v\"}}")),
+        // The key written with an escape is the same key.
+        (20_000, format!("{{\"\\u0040context\":{inner},\"t0\":\"v\"}}")),
+        // A repeated member that holds a context: a map keeps only the last.
+        (
+            20_001,
+            format!(
+                "{{\"@context\":{{\"a\":\"urn:a\"}},\"a\":{{\"@context\":{inner},\"t0\":\"v\"}},\"a\":{{}}}}"
+            ),
+        ),
+    ];
+    for (terms, body) in &over {
+        let refused = put(&kernel, &owner, &name, JSON_LD, body, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("and this body defines {terms};")),
+            "{refused}"
+        );
+    }
+    // A repeated term counts each time it is written.
+    let repeated = vec!["\"t\":\"urn:x\""; MAX_CONTEXT_TERMS + 1].join(",");
+    let refused = put(
+        &kernel,
+        &owner,
+        &name,
+        JSON_LD,
+        &format!("{{\"@context\":{{{repeated}}},\"@id\":\"#it\"}}"),
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+    // Nothing was written by any of them.
+    let kept = get(&kernel, &owner, &name, Some(TURTLE)).await.unwrap();
+    assert!(!text(&kept).contains("1e999"));
 }
 
 #[test]
@@ -1490,4 +1557,138 @@ async fn media_types_are_compared_without_regard_to_case() {
     put(&kernel, &owner, &name, "Application/LD+JSON", "{}", &[])
         .await
         .unwrap();
+}
+
+fn over_declared(refused: Error) {
+    assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+    assert!(
+        refused.to_string().contains(&format!(
+            "a document's declarations may hold at most {MAX_DECLARED_BYTES} bytes once resolved"
+        )),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn turtle_declarations_cannot_hold_more_than_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "declared");
+    // One long base and many prefixes that resolve against it: each holds a copy of the base.
+    // 9,000 copies of 8 KB is about 72 MB, safe to parse if the check were missing, and past
+    // the bound of 64 MiB.
+    let long = format!("http://example.org/{}/", "a".repeat(8_000));
+    let lines =
+        |line: &dyn Fn(usize) -> String| (0..9_000).map(line).collect::<Vec<_>>().join("\n");
+    let shapes = [
+        format!(
+            "@base <{long}> .\n{}\n",
+            lines(&|i| format!("@prefix p{i}: <> ."))
+        ),
+        format!(
+            "BASE <{long}>\n{}\n",
+            lines(&|i| format!("PREFIX p{i}: <>"))
+        ),
+        // Any letter case, and no space before `<`.
+        format!("bAsE<{long}>\n{}\n", lines(&|i| format!("PrEfIx p{i}:<>"))),
+        // A declaration straight after a statement's `.`.
+        format!(
+            "@base<{long}>.{}\n",
+            lines(&|i| format!("<#s> <urn:p> <#o>.PREFIX p{i}:<>"))
+        ),
+    ];
+    for body in &shapes {
+        assert!(body.len() < 400_000);
+        over_declared(
+            put(&kernel, &owner, &name, TURTLE, body, &[])
+                .await
+                .unwrap_err(),
+        );
+    }
+    assert!(get(&kernel, &owner, &name, None).await.is_err());
+    // The words in a comment, a string or an address are not declarations.
+    let quoted = vec!["@prefix p: <> ."; 9_000].join(" ");
+    let body = format!(
+        "@base <{long}> .\n# {quoted}\n<#s> <urn:p> \"{quoted}\", \"\"\"{quoted}\"\"\", '{quoted}' .\n"
+    );
+    put(&kernel, &owner, &name, TURTLE, &body, &[])
+        .await
+        .unwrap();
+    // 200 ordinary prefixes pass.
+    let mut body = (0..200)
+        .map(|i| format!("@prefix v{i}: <http://example.org/vocabularies/{i}#> ."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    body.push_str("\n<#me> v0:name \"Alice\" .\n");
+    put(&kernel, &owner, &name, TURTLE, &body, &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn json_ld_declarations_cannot_hold_more_than_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "declared");
+    // 768 terms that share one 100 KB prefix: about 77 MB if each held a copy, safe to parse
+    // if the check were missing, and past the bound of 64 MiB.
+    let long = format!("http://example.org/{}/", "a".repeat(100_000));
+    let terms = (0..MAX_CONTEXT_TERMS - 1)
+        .map(|i| format!("\"t{i}\":\"P:x{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body =
+        format!("{{\"@context\":{{\"P\":\"{long}\",{terms}}},\"@id\":\"#it\",\"t0\":\"v\"}}");
+    over_declared(
+        put(&kernel, &owner, &name, JSON_LD, &body, &[])
+            .await
+            .unwrap_err(),
+    );
+    assert!(get(&kernel, &owner, &name, None).await.is_err());
+    // 700 ordinary terms pass.
+    let terms = (0..700)
+        .map(|i| format!("\"t{i}\":\"http://example.org/vocabulary#t{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!("{{\"@context\":{{{terms}}},\"@id\":\"#it\",\"t0\":\"v\"}}");
+    put(&kernel, &owner, &name, JSON_LD, &body, &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_read_does_not_parse_write_conditions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "card");
+    put(&kernel, &owner, &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    for (header, value) in [("if-match", "not a tag"), ("if-none-match", "*, \"a\"")] {
+        // A read ignores them.
+        let read = kernel
+            .issue(arg(request(Verb::Source, &name), header, value), &owner)
+            .await
+            .unwrap();
+        assert!(text(&read).contains("Alice"));
+        // A write and a delete refuse them.
+        let refused = put(&kernel, &owner, &name, TURTLE, CARD, &[(header, value)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, Error::InvalidArgument { .. }),
+            "{refused}"
+        );
+        let refused = delete(&kernel, &owner, &name, &[(header, value)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, Error::InvalidArgument { .. }),
+            "{refused}"
+        );
+    }
+    assert!(get(&kernel, &owner, &name, None).await.is_ok());
 }

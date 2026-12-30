@@ -27,6 +27,9 @@ oxiri = "0.2.11"
 percent-encoding = "2.1"
 # Counting a JSON-LD body's context terms before the parse; already in ikigai-jsonld's graph.
 serde_json = "1.0.158"
+# The visitor that counts a JSON-LD body's context terms as serde_json reads it; 1.0.230 is in
+# this workspace's graph already.
+serde = "1.0.230"
 # A store that does not open is logged for the operator; 0.1.45 is in ikigai-core's graph.
 tracing = "0.1.45"
 # The fetcher's resolver and transport seams. 0.1.92 is the version in ikigai-cli's graph.

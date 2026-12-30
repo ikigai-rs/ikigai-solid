@@ -80,6 +80,19 @@ pub const MAX_CONTEXT_TERMS: usize = 768;
 /// runs, and refused as soon as it is passed.
 pub const MAX_PARSED_BYTES: usize = 64 << 20;
 
+/// The most a body's declarations may hold before any triple is read: the number of
+/// declarations times the bytes of their addresses, the document's own address included,
+/// 64 MiB. Checked before the parse, by one rule for both types.
+///
+/// A declaration is an `@prefix`, `PREFIX`, `@base` or `BASE` in Turtle, and a term, `@vocab` or
+/// `@base` in a JSON-LD context. The parser holds each declared name resolved, and a resolved
+/// name can be no longer than all those addresses together, so the product bounds what is
+/// held. Without it, memory grows with the square of the body: a Turtle body of 46 KB with one
+/// long `@base` and 1,500 lines `@prefix p1:<>.` held 30 MB, and 1 MB would hold about 15 GB;
+/// 768 JSON-LD terms that share one long prefix do the same. 200 ordinary prefixes, or 700
+/// ordinary terms, stay far below the bound.
+pub const MAX_DECLARED_BYTES: usize = 64 << 20;
+
 /// The fixed cost counted for each parsed triple, besides its terms' bytes. Measured
 /// 2026-12-30 on aarch64: `size_of::<oxrdf::Triple>()` is 144 bytes, and each of a triple's
 /// three terms holds its text in an allocation of its own (16 bytes or more of allocator
@@ -570,10 +583,12 @@ fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
     };
     if format == RdfFormat::Turtle {
         ikigai_rdf::check_turtle_nesting(&String::from_utf8_lossy(body), ARG_CONTENT)?;
+        check_declared_bytes(turtle_declarations(body), base)?;
         return read(body, format, base);
     }
     ikigai_jsonld::check_json_nesting(body, ARG_CONTENT)?;
-    check_context_terms(body)?;
+    let declared = check_context_terms(body)?;
+    check_declared_bytes(declared, base)?;
     // JSON-LD's expansion recurses once per nested object, so it runs on a thread with the
     // stack ikigai-jsonld sizes for its bound. No document loader is given to the parser, so
     // a remote context is never fetched: it is refused as a parse error.
@@ -587,54 +602,284 @@ fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
         .map_err(|_| Error::Endpoint("the JSON-LD parser stopped".to_string()))?
 }
 
-/// Refuse a JSON-LD body whose `@context` values define more than [`MAX_CONTEXT_TERMS`] terms
-/// in total. The nesting is bounded before this runs, so walking the value cannot overflow.
-fn check_context_terms(body: &[u8]) -> Result<()> {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        // Not JSON: the parser refuses it, before any context is read.
-        return Ok(());
-    };
-    let total = context_terms(&value);
-    if total > MAX_CONTEXT_TERMS {
+/// Refuse a JSON-LD body that serde_json cannot read, as unreadable, and one whose `@context`
+/// values define more than [`MAX_CONTEXT_TERMS`] terms in total. Returns what the contexts
+/// declare, for [`check_declared_bytes`].
+///
+/// The parser reads as it goes, so it expands a context before it reaches a later error: a
+/// body that is not JSON never reaches it. The terms are counted while the body is read, not
+/// from a finished map, so a repeated key counts each time it is written, at every depth, and
+/// a key written with escapes is the key it spells. The nesting is bounded before this runs.
+fn check_context_terms(body: &[u8]) -> Result<Declared> {
+    let mut reader = serde_json::Deserializer::from_slice(body);
+    let declared = serde::de::DeserializeSeed::deserialize(Walk(Within::Plain), &mut reader)
+        .and_then(|declared| reader.end().map(|()| declared))
+        .map_err(|e| Error::InvalidArgument {
+            name: ARG_CONTENT.to_string(),
+            detail: format!("unreadable: the body is not valid JSON: {e}"),
+        })?;
+    if declared.count > MAX_CONTEXT_TERMS {
         return Err(Error::OverBudget {
             detail: format!(
                 "a JSON-LD document's contexts may define at most {MAX_CONTEXT_TERMS} terms, \
-                 and this body defines {total}; nothing was written"
+                 and this body defines {}; nothing was written",
+                declared.count
+            ),
+        });
+    }
+    Ok(declared)
+}
+
+/// What a body's declarations hold before any triple is read: how many there are, and the
+/// bytes of their addresses. In JSON-LD a declaration is a term, `@vocab` or `@base` of a
+/// context (every key of a context is counted); in Turtle an `@prefix`, `PREFIX`, `@base` or
+/// `BASE`.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Declared {
+    count: usize,
+    bytes: usize,
+}
+
+impl Declared {
+    fn add(self, other: Declared) -> Declared {
+        Declared {
+            count: self.count.saturating_add(other.count),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+}
+
+/// Where in a JSON-LD body [`Walk`] is reading.
+#[derive(Clone, Copy)]
+enum Within {
+    /// Outside every context.
+    Plain,
+    /// A `@context` value: each key of an object is a declaration.
+    Context,
+    /// Inside a context's term definition: its strings are address bytes, and a `@context`
+    /// key in it is a scoped context.
+    Definition,
+}
+
+/// Counts a JSON-LD body's declarations as serde_json reads it.
+struct Walk(Within);
+
+impl<'de> serde::de::DeserializeSeed<'de> for Walk {
+    type Value = Declared;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Declared, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Walk {
+    type Value = Declared;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Declared, E> {
+        Ok(Declared::default())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Declared, E> {
+        Ok(Declared::default())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Declared, E> {
+        Ok(Declared::default())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Declared, E> {
+        Ok(Declared::default())
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Declared, E> {
+        Ok(Declared::default())
+    }
+
+    fn visit_str<E>(self, text: &str) -> std::result::Result<Declared, E> {
+        // A string in a context is an address (or, at a context's top, a remote context's,
+        // which the parser refuses): counted too much rather than too little.
+        Ok(match self.0 {
+            Within::Plain => Declared::default(),
+            Within::Context | Within::Definition => Declared {
+                count: 0,
+                bytes: text.len(),
+            },
+        })
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut items: A,
+    ) -> std::result::Result<Declared, A::Error> {
+        let mut declared = Declared::default();
+        while let Some(item) = items.next_element_seed(Walk(self.0))? {
+            declared = declared.add(item);
+        }
+        Ok(declared)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut members: A,
+    ) -> std::result::Result<Declared, A::Error> {
+        let mut declared = Declared::default();
+        // serde_json hands each key unescaped, so `"\u0040context"` is `@context` here.
+        while let Some(key) = members.next_key::<String>()? {
+            let within = match self.0 {
+                Within::Plain if key == "@context" => Within::Context,
+                Within::Plain => Within::Plain,
+                Within::Context => {
+                    declared = declared.add(Declared {
+                        count: 1,
+                        bytes: key.len(),
+                    });
+                    // `@context` inside a context is not a term; it is read as one anyway.
+                    if key == "@context" {
+                        Within::Context
+                    } else {
+                        Within::Definition
+                    }
+                }
+                Within::Definition => {
+                    declared = declared.add(Declared {
+                        count: 0,
+                        bytes: key.len(),
+                    });
+                    if key == "@context" {
+                        Within::Context
+                    } else {
+                        Within::Definition
+                    }
+                }
+            };
+            declared = declared.add(members.next_value_seed(Walk(within))?);
+        }
+        Ok(declared)
+    }
+}
+
+/// Refuse a body whose declarations, with the document's own address, could hold more than
+/// [`MAX_DECLARED_BYTES`] once resolved: their number times the bytes of their addresses.
+fn check_declared_bytes(declared: Declared, base: &str) -> Result<()> {
+    let count = declared.count.saturating_add(1);
+    let bytes = declared.bytes.saturating_add(base.len());
+    if count.saturating_mul(bytes) > MAX_DECLARED_BYTES {
+        return Err(Error::OverBudget {
+            detail: format!(
+                "a document's declarations may hold at most {MAX_DECLARED_BYTES} bytes once \
+                 resolved, and this body's {} declarations of {} address bytes could hold \
+                 more; nothing was written",
+                declared.count, bytes
             ),
         });
     }
     Ok(())
 }
 
-/// The terms every `@context` in `value` defines, scoped contexts inside term definitions
-/// included (they are `@context` keys deeper in the tree).
-fn context_terms(value: &serde_json::Value) -> usize {
-    use serde_json::Value;
-    fn defined(context: &Value) -> usize {
-        match context {
-            Value::Object(terms) => terms.len(),
-            Value::Array(items) => items.iter().map(defined).sum(),
-            _ => 0,
-        }
+/// The declarations of a Turtle body, found as `ikigai_rdf::check_turtle_nesting` reads it:
+/// past comments, strings and addresses. A declaration is the word `prefix` or `base`, in any
+/// letter case, with or without `@`, that is not part of a longer name; its address is the next
+/// `<…>`, with or without space before it. When in doubt the scan counts too much (a word
+/// `base` after a `.` inside a local name counts, and so does a language tag `@base`), never
+/// too little.
+fn turtle_declarations(body: &[u8]) -> Declared {
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        Code,
+        /// After one `<` in code: a second makes `<<`, anything else starts an address.
+        Lt,
+        Iri,
+        IriEscaped,
+        Comment,
+        /// After `n` opening quotes `q`.
+        Quotes(u8, u8),
+        Short(u8),
+        ShortEscaped(u8),
+        /// A long string closed by three `q`; `run` of them seen so far.
+        Long(u8, u8),
+        LongEscaped(u8),
     }
-    match value {
-        Value::Object(members) => members
-            .iter()
-            .map(|(key, member)| {
-                let own = if key == "@context" {
-                    defined(member)
+    // Bytes that continue a name, so that a word touching them is not a keyword. `.` is not
+    // one: `<c>.PREFIX` declares.
+    let continues = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'%' | b'\\') || b >= 0x80
+    };
+    let mut declared = Declared::default();
+    // Whether a declaration waits for its address.
+    let mut pending = false;
+    let mut iri = 0usize;
+    let mut at = At::Code;
+    let mut i = 0;
+    while i < body.len() {
+        let b = body[i];
+        at = match at {
+            At::Code => match b {
+                b'<' => At::Lt,
+                b'#' => At::Comment,
+                b'"' | b'\'' => At::Quotes(b, 1),
+                _ => {
+                    for word in [&b"prefix"[..], &b"base"[..]] {
+                        let end = i + word.len();
+                        if end <= body.len()
+                            && body[i..end].eq_ignore_ascii_case(word)
+                            && (i == 0 || !continues(body[i - 1]))
+                            && body.get(end).is_none_or(|&next| !continues(next))
+                        {
+                            declared.count = declared.count.saturating_add(1);
+                            pending = true;
+                        }
+                    }
+                    At::Code
+                }
+            },
+            At::Lt if b == b'<' => At::Code,
+            At::Lt | At::Iri | At::IriEscaped if b == b'>' && at != At::IriEscaped => {
+                if pending {
+                    declared.bytes = declared.bytes.saturating_add(iri);
+                    pending = false;
+                }
+                iri = 0;
+                At::Code
+            }
+            At::Lt | At::Iri | At::IriEscaped => {
+                iri += 1;
+                if b == b'\\' && at != At::IriEscaped {
+                    At::IriEscaped
                 } else {
-                    0
-                };
-                own.saturating_add(context_terms(member))
-            })
-            .fold(0usize, usize::saturating_add),
-        Value::Array(items) => items
-            .iter()
-            .map(context_terms)
-            .fold(0usize, usize::saturating_add),
-        _ => 0,
+                    At::Iri
+                }
+            }
+            At::Comment if b == b'\n' || b == b'\r' => At::Code,
+            At::Comment => At::Comment,
+            At::Quotes(q, 1) if b == q => At::Quotes(q, 2),
+            At::Quotes(q, 2) if b == q => At::Long(q, 0),
+            // Two quotes and something else: an empty string, then code again.
+            At::Quotes(_, 2) => {
+                at = At::Code;
+                continue;
+            }
+            At::Quotes(q, _) | At::Short(q) if b == b'\\' => At::ShortEscaped(q),
+            At::Quotes(q, _) | At::Short(q) if b == q => At::Code,
+            At::Quotes(q, _) | At::Short(q) | At::ShortEscaped(q) => At::Short(q),
+            At::Long(q, _) if b == b'\\' => At::LongEscaped(q),
+            At::Long(q, 2) if b == q => At::Code,
+            At::Long(q, run) if b == q => At::Long(q, run + 1),
+            At::Long(q, _) | At::LongEscaped(q) => At::Long(q, 0),
+        };
+        i += 1;
     }
+    // An address left open is counted to the end of the body.
+    if pending {
+        declared.bytes = declared.bytes.saturating_add(iri);
+    }
+    declared
 }
 
 fn read(body: &[u8], format: RdfFormat, base: &str) -> Result<Vec<Triple>> {
@@ -799,6 +1044,14 @@ struct Conditions {
 }
 
 impl Conditions {
+    /// No condition, as for a read.
+    fn none() -> Self {
+        Self {
+            if_match: None,
+            if_none_match: None,
+        }
+    }
+
     fn of(inv: &Invocation<'_>) -> Result<Self> {
         Ok(Self {
             if_match: inv
@@ -1101,11 +1354,17 @@ impl Endpoint for DocumentEndpoint {
                 })
             }
         }
-        // A condition that lists tags also needs Read: a tag is a hash of the content, so with
-        // Write alone a caller could test guesses with If-Match, free when wrong. `*` tells only
-        // whether the document exists, which Write alone may learn.
-        let conditions = Conditions::of(inv)?;
-        if verb != Verb::Source && conditions.lists_tags() {
+        // Write conditions are read for a write and a delete only: a read ignores them, so a
+        // malformed one cannot refuse it. A condition that lists tags also needs Read: a tag
+        // is a hash of the content, so with Write alone a caller could test guesses with
+        // If-Match, free when wrong. `*` tells only whether the document exists, which Write
+        // alone may learn.
+        let conditions = if verb == Verb::Source {
+            Conditions::none()
+        } else {
+            Conditions::of(inv)?
+        };
+        if conditions.lists_tags() {
             target.require(inv.capability, Mode::Read, &region)?;
         }
         let base = self.0.known(&target)?;
