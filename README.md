@@ -27,7 +27,8 @@ Status: scaffold. Nothing is built and nothing is published.
 ## Known limits
 
 - The outbound fetcher (B6a): under the open issuer policy, four slow issuers can hold all four
-  places for unauthenticated fetches, for up to the fetch time limit each.
+  places for unauthenticated fetches, for up to the fetch time limit each. A place kept for the
+  issuers the operator lists is left for later.
 - The real transport states no expiry: a `Cache-Control` reader belongs in ikigai-http, which has
   a private one, and none is written here. Until it is shared, discovery and key sets are kept 60
   seconds and profiles not at all.

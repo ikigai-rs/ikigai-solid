@@ -971,7 +971,17 @@ fn refusal_sentences_are_plain_words() {
         FetchError::TooManyRedirects(u.clone())
             .detail(&other)
             .to_string(),
-        "Fetch refused: https://idp.example/card redirected more than 1 times."
+        "Fetch refused: https://idp.example/card redirected more than once."
+    );
+    let twice = Limits {
+        max_redirects: 2,
+        ..Limits::default()
+    };
+    assert_eq!(
+        FetchError::TooManyRedirects(u.clone())
+            .detail(&twice)
+            .to_string(),
+        "Fetch refused: https://idp.example/card redirected more than twice."
     );
     let reasons = [
         (NotPublic::Loopback, "a loopback address"),

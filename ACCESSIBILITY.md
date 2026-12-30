@@ -51,12 +51,14 @@ What the crate emits today that people read:
   loopback address", "a private address", "a link-local address", "an unspecified address", "a
   multicast address", "the broadcast address", "a shared address space address", "a
   documentation address", "a benchmarking address", "a reserved address", "this host's own
-  address"); more redirects than the limit; a redirect without a usable Location; a profile
+  address"); more redirects than the limit (in words: "more than once", "more than twice", "more
+  than 3 times"); a redirect without a usable Location (none, or one over the length limit); a profile
   before the token verified; an issuer this host does not trust; an issuer that failed recently;
   too many sign-ins being checked at once; a status that is not a success; more than the size
-  limit; longer than the time limit; a failed connection; an address given with a user name or
-  password (which the sentence does not repeat); a key set fetched again too soon. The numbers
-  are read from the fetcher's `Limits`. Every sentence is pinned exactly by the same test.
+  limit; longer than the time limit; a failed connection; an address or an issuer given with a
+  user name or password (which the sentence does not repeat); a key set fetched again too soon.
+  The numbers are read from the fetcher's `Limits`. Every sentence is pinned exactly by the same
+  test. `FetchError`'s `Debug` form carries the same detail, so it is for the log too.
 
 Still to come, each listed here with its form and its test when it arrives:
 
@@ -124,6 +126,8 @@ output people read.
 - 2026-12-29: first version, for the scaffold.
 - 2026-12-29: the outbound fetcher's refusal sentences (build item B6a).
 - 2026-12-29: one public sentence for every failed fetch; the detail kept for the operator's log.
+- 2026-12-29: the redirect sentence says "once" and "twice" in words; an issuer with a user name
+  or password is refused with the existing sentence, without repeating them.
 
 ## References
 

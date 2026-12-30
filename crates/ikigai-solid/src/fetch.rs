@@ -11,16 +11,28 @@
 //!   resolves to any refused address is refused whole.
 //! - **Connect to the address that was checked.** The [`Transport`] is handed that address and
 //!   never resolves the name again.
-//! - **Redirects** are followed here, at most 3, each `https`, each new name resolved and checked.
+//! - **Redirects** are followed here, at most 3, each `https`, each new name resolved and checked,
+//!   each `Location` at most 2,048 bytes.
 //! - **Only `https`**, port 443 unless the [`IssuerPolicy`] names another; 256 KiB and 5 seconds
-//!   per fetch (the redirects included); no cookies, no credentials sent.
+//!   per fetch (the redirects and every wait for a place included); no cookies, no credentials
+//!   sent, and an address or issuer given with a user name or password is refused.
+//! - **At most 4 addresses are tried.** Every address the name resolves to is checked; then the
+//!   first 4 are tried in order, each with an equal share of the time left to connect.
 //! - **Unauthenticated starts are limited.** Before a token has verified ([`Start::Unauthenticated`])
 //!   only an admitted issuer's discovery document and key set may be fetched; at most 4 such
-//!   fetches at once host-wide, at most 1 per issuer (the others wait for its result), and a
-//!   failed issuer is refused for 60 seconds.
+//!   fetches at once host-wide, at most 1 per issuer (the others wait for its result, at most 5
+//!   seconds for its place), and a failed issuer is refused for 60 seconds.
+//! - **Verified fetches are limited too**: at most 32 at once host-wide and 4 at once to one
+//!   remote host, since a fetch goes on after its caller leaves.
 //! - **Cache lifetime is capped**: profiles at the lesser of their expiry and 10 minutes,
-//!   discovery and key sets at the lesser of their expiry and 1 hour, failures 60 seconds; a key
-//!   set is refetched for an unknown `kid` at most once a minute ([`Fetcher::refresh`]).
+//!   discovery and key sets at the lesser of their expiry and 1 hour but at least 60 seconds
+//!   (an answer with no stated expiry, `no-store` or less is kept 60 seconds), failures 60
+//!   seconds. A key set is refetched for an unknown `kid` at most once a minute
+//!   ([`Fetcher::refresh`]), and a refresh joins a fetch of that key set already running.
+//! - **The cache is bounded** by 4,096 entries and 64 MiB; when full it drops profiles and
+//!   failures before discovery documents and key sets.
+//!
+//! The numbers are [`Limits::default`]'s; a host may set others.
 //!
 //! The fetcher holds no kernel capability: the operator's issuer policy is its whole authority.
 
@@ -130,7 +142,8 @@ pub struct Answer {
     pub status: u16,
     /// The `Location` header, for a redirect.
     pub location: Option<String>,
-    /// How long the answer may be kept, if it said; `None` keeps it not at all.
+    /// How long the answer may be kept, if it said. With `None`, a profile is not kept, and a
+    /// discovery document or key set is kept [`Limits::issuer_floor`] (60 seconds).
     pub expires_in: Option<Duration>,
     /// The body, never more than [`Limits::max_bytes`].
     pub body: Vec<u8>,
@@ -196,6 +209,10 @@ pub struct Fetched {
 /// may be told. [`FetchError::detail`] is the operator's sentence for the log: it names the
 /// address, whether its name resolved and to what kind of address, so it is never shown to
 /// whoever sent the request.
+///
+/// Its `Debug` form (`{:?}`) holds the same detail as [`FetchError::detail`]: the address and
+/// the kind of address. A host logs it at most, and must never send it to whoever made the
+/// request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FetchError {
     /// The address is not `https`.
@@ -280,8 +297,8 @@ impl fmt::Display for Detail<'_> {
             FetchError::TooManyRedirects(u) => {
                 write!(
                     f,
-                    "Fetch refused: {u} redirected more than {} times.",
-                    limits.max_redirects
+                    "Fetch refused: {u} redirected more than {}.",
+                    times(limits.max_redirects)
                 )
             }
             FetchError::BadRedirect(u) => {
@@ -332,6 +349,15 @@ impl fmt::Display for Detail<'_> {
 }
 
 impl std::error::Error for FetchError {}
+
+/// "once", "twice", or "3 times".
+fn times(n: usize) -> String {
+    match n {
+        1 => "once".to_owned(),
+        2 => "twice".to_owned(),
+        n => format!("{n} times"),
+    }
+}
 
 struct Entry {
     result: Result<Fetched, FetchError>,
@@ -994,8 +1020,10 @@ impl Resolver for SystemResolver {
 /// The transport on `reqwest`: one client per fetch, its name pinned to the checked address, no
 /// proxy, no redirects, no cookies, `https` only, the limits' time and size.
 ///
-/// It reports no expiry: no vetted `Cache-Control` reader is in the dependency graph yet, so
-/// an answer fetched through it is not cached (a failure still is, for 60 seconds).
+/// It reports no expiry: no vetted `Cache-Control` reader is in the dependency graph yet. So a
+/// profile fetched through it is not kept, a discovery document or key set is kept
+/// [`Limits::issuer_floor`] (60 seconds), and a failure [`Limits::failure_lifetime`] (60
+/// seconds).
 #[derive(Clone, Debug, Default)]
 pub struct ReqwestTransport {
     /// A root the loopback tests trust, made in the test. Never set outside this crate's tests.
