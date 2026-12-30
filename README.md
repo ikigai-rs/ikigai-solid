@@ -45,7 +45,11 @@ Keep sign-in on a separate domain from the pods and their parent domain.
 ## Documents
 
 `ikigai_solid::document::Documents` serves `urn:solid:document:pod:{pod}:path:{path}` for the
-pods a `NameMap` holds. Mount `Documents::space()` in a kernel.
+pods a `NameMap` holds. Mount `Documents::space()` in a kernel. `Documents::new` refuses a root
+that is not an existing directory, so a missing disk does not look like empty pods. When a pod's
+store does not open, the caller is told a fixed sentence and the detail, with the path, goes to
+the host's log (`tracing`, at error level). Media types are compared without regard to letter
+case.
 
 - **One store per pod.** Each pod's documents live in an ikigai-store store in its own
   directory, `{root}/{pod_directory(pod)}`, under the root you name. `document::pod_directory`

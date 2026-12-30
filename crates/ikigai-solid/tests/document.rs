@@ -26,7 +26,7 @@ fn mount(root: &Path) -> (Documents, Kernel) {
 }
 
 fn mount_with(root: &Path, limits: Limits) -> (Documents, Kernel) {
-    let documents = Documents::with_limits(map(), root, limits);
+    let documents = Documents::with_limits(map(), root, limits).unwrap();
     let kernel = Kernel::new(Arc::new(documents.space()));
     (documents, kernel)
 }
@@ -1343,4 +1343,66 @@ fn every_pod_has_a_directory_of_its_own_on_every_file_system() {
             .contains("needs a directory name of 258 bytes, and a file system allows at most 255"),
         "{refused}"
     );
+}
+
+#[test]
+fn a_root_that_is_not_an_existing_directory_is_refused_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    for root in [missing, file] {
+        let refused = Documents::new(map(), &root).err().expect("refused");
+        assert!(
+            refused.to_string().contains("is not an existing directory"),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_store_that_does_not_open_gives_a_fixed_sentence_without_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    // A file where alice's directory belongs: her store cannot open.
+    std::fs::write(dir.path().join("alice"), b"not a store").unwrap();
+    let refused = get(&kernel, &Capability::root(), &doc("alice", "card"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Unavailable(_)), "{refused}");
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "unavailable: {}",
+            ikigai_solid::document::STORE_DID_NOT_OPEN
+        )
+    );
+    let path = dir.path().to_string_lossy().to_string();
+    assert!(!refused.to_string().contains(&path), "{refused}");
+}
+
+#[tokio::test]
+async fn media_types_are_compared_without_regard_to_case() {
+    // RFC 9110, section 8.3.1: "The type and subtype tokens are case-insensitive."
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "case");
+    put(
+        &kernel,
+        &owner,
+        &name,
+        "Text/Turtle; charset=UTF-8",
+        CARD,
+        &[],
+    )
+    .await
+    .unwrap();
+    let served = get(&kernel, &owner, &name, Some("APPLICATION/LD+JSON"))
+        .await
+        .unwrap();
+    assert_eq!(served.repr_type.to_string(), JSON_LD);
+    put(&kernel, &owner, &name, "Application/LD+JSON", "{}", &[])
+        .await
+        .unwrap();
 }

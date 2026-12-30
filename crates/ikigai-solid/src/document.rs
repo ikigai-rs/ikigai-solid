@@ -229,6 +229,10 @@ pub fn pod_directory(pod: &str) -> Result<String> {
     Ok(name)
 }
 
+/// What a caller is told when a pod's store does not open. The detail goes to the host's log.
+pub const STORE_DID_NOT_OPEN: &str =
+    "the pod's store could not be opened; try again later, and tell the operator if it lasts";
+
 /// One open pod store.
 struct PodStore {
     /// Held so the store is closed only when this is dropped.
@@ -262,24 +266,38 @@ pub struct Documents {
 
 impl Documents {
     /// The documents of the pods `map` holds, each pod's store in `{root}/{pod_directory(pod)}`.
-    pub fn new(map: NameMap, root: impl Into<PathBuf>) -> Self {
+    /// Refused when `root` is not an existing directory.
+    pub fn new(map: NameMap, root: impl Into<PathBuf>) -> Result<Self> {
         Self::with_limits(map, root, Limits::default())
     }
 
     /// [`new`](Self::new) with other [`Limits`]. A `max_open` of 0 is taken as 1.
-    pub fn with_limits(map: NameMap, root: impl Into<PathBuf>, limits: Limits) -> Self {
+    ///
+    /// Refused when `root` is not an existing directory: a missing disk must not look like
+    /// empty pods.
+    pub fn with_limits(map: NameMap, root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
+        let root = root.into();
+        if !root.is_dir() {
+            return Err(Error::InvalidArgument {
+                name: "root".to_string(),
+                detail: format!(
+                    "the document root {} is not an existing directory",
+                    root.display()
+                ),
+            });
+        }
         let limits = Limits {
             max_open: limits.max_open.max(1),
             ..limits
         };
-        Self {
+        Ok(Self {
             inner: Arc::new(Inner {
                 map,
-                root: root.into(),
+                root,
                 limits,
                 open: Mutex::new(HashMap::new()),
             }),
-        }
+        })
     }
 
     /// The space a host mounts: every name under [`DOCUMENT_PREFIX`].
@@ -336,7 +354,13 @@ impl Documents {
                 }
             }
         }
-        let (store, _handle) = DurableStore::open_shared(self.inner.root.join(&directory))?;
+        let (store, _handle) = DurableStore::open_shared(self.inner.root.join(&directory))
+            .map_err(|error| {
+                // The caller gets a fixed sentence; the detail, with the server's path, goes to
+                // the host's log.
+                tracing::error!(pod, %error, "a pod's store did not open");
+                Error::Unavailable(STORE_DID_NOT_OPEN.to_string())
+            })?;
         let writer = store
             .shared_writer()
             .ok_or_else(|| Error::Endpoint("the pod's store gave no writer".to_string()))?;
@@ -471,7 +495,7 @@ fn triples_of(store: &Store, graph: &NamedNode) -> Result<Vec<Triple>> {
 
 /// The faces this mount serves, by `as`.
 fn face(requested: Option<&str>) -> Result<&'static str> {
-    match requested.map(media_base) {
+    match requested.map(media_base).as_deref() {
         None | Some(TURTLE) => Ok(TURTLE),
         Some(JSON_LD) => Ok(JSON_LD),
         Some(other) => Err(Error::InvalidArgument {
@@ -484,8 +508,15 @@ fn face(requested: Option<&str>) -> Result<&'static str> {
     }
 }
 
-fn media_base(media: &str) -> &str {
-    media.split(';').next().unwrap_or(media).trim()
+/// A media type without its parameters, in lower case: RFC 9110, section 8.3.1, "The type and
+/// subtype tokens are case-insensitive."
+fn media_base(media: &str) -> String {
+    media
+        .split(';')
+        .next()
+        .unwrap_or(media)
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// Serialize one document's triples in `face`. The same stored triples give the same bytes:
@@ -525,7 +556,7 @@ pub fn etag(face: &str, bytes: &[u8]) -> String {
 /// Parse a body of `content_type` into the triples of a document at `base`. The size is
 /// checked by the caller, the nesting here, both before the parser runs.
 fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
-    let format = match media_base(content_type) {
+    let format = match media_base(content_type).as_str() {
         TURTLE => RdfFormat::Turtle,
         JSON_LD => RdfFormat::from_media_type(JSON_LD).expect("ld+json is a known media type"),
         other => {
