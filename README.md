@@ -48,7 +48,11 @@ Keep sign-in on a separate domain from the pods and their parent domain.
 pods a `NameMap` holds. Mount `Documents::space()` in a kernel.
 
 - **One store per pod.** Each pod's documents live in an ikigai-store store in its own
-  directory, `{root}/{pod}`, under the root you name. A store opens when its pod is first asked
+  directory, `{root}/{pod_directory(pod)}`, under the root you name. `document::pod_directory`
+  keeps `a-z`, `0-9`, `-`, `_` and `.` and percent-encodes every other byte in upper-case hex,
+  so `alice` stays `alice` and `Alice` becomes `%41lice`: two keys are never one directory,
+  even on a file system that ignores letter case or normalizes Unicode. A key whose directory
+  name would be over 255 bytes is refused. A store opens when its pod is first asked
   for and closes after it has been idle for `Limits::idle` (10 minutes by default). At most
   `Limits::max_open` stores are open at once (64 by default). Call `Documents::close_idle` on a
   timer if you want idle stores closed between requests. A pod the map does not hold is refused,

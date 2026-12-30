@@ -2,7 +2,7 @@
 //! `urn:solid:document:pod:{pod}:path:{path}` (build item B2, part 1: RDF documents only).
 //!
 //! **One store per pod** (the note's decisions 13 and 19). [`Documents`] owns one ikigai-store
-//! [`DurableStore`] per pod as a library value, each in its own directory `{root}/{pod}` under a
+//! [`DurableStore`] per pod as a library value, each in its own directory `{root}/{pod_directory(pod)}` under a
 //! root the operator names. A pod's store is opened when a request for it arrives and closed
 //! when it has been idle ([`Limits::idle`]), and at most [`Limits::max_open`] are open at once.
 //! A pod the [`NameMap`] does not hold is refused before any directory is made, and the map's
@@ -191,6 +191,44 @@ impl Default for Limits {
     }
 }
 
+/// The most bytes a pod's directory name may take: 255, the limit of common file systems
+/// (APFS, ext4, NTFS in UTF-16 units).
+pub const MAX_POD_DIRECTORY_BYTES: usize = 255;
+
+/// The name of `pod`'s directory under the root: the key with every byte outside `a-z`, `0-9`,
+/// `-`, `_` and `.` percent-encoded, in upper-case hex. `alice` stays `alice`, and `Alice`
+/// becomes `%41lice`.
+///
+/// Two keys that differ in any byte get two names that differ in letters a file system does not
+/// fold: no case-insensitive file system (macOS, Windows) joins `alice` and `Alice`, and no
+/// normalizing one (APFS) joins two Unicode spellings of one word, since every name is plain
+/// ASCII with no upper-case letter outside an escape, whose hex is always upper-case. Backup and
+/// export use this function to find a pod's directory.
+///
+/// Refused when the name would be longer than [`MAX_POD_DIRECTORY_BYTES`].
+pub fn pod_directory(pod: &str) -> Result<String> {
+    let mut name = String::with_capacity(pod.len());
+    for byte in pod.bytes() {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_' | b'.')
+        {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if name.len() > MAX_POD_DIRECTORY_BYTES {
+        return Err(Error::InvalidArgument {
+            name: "pod".to_string(),
+            detail: format!(
+                "too long: the pod {pod} needs a directory name of {} bytes, and a file system \
+                 allows at most {MAX_POD_DIRECTORY_BYTES}; the operator must give it a shorter key",
+                name.len()
+            ),
+        });
+    }
+    Ok(name)
+}
+
 /// One open pod store.
 struct PodStore {
     /// Held so the store is closed only when this is dropped.
@@ -223,7 +261,7 @@ pub struct Documents {
 }
 
 impl Documents {
-    /// The documents of the pods `map` holds, each pod's store in `{root}/{pod}`.
+    /// The documents of the pods `map` holds, each pod's store in `{root}/{pod_directory(pod)}`.
     pub fn new(map: NameMap, root: impl Into<PathBuf>) -> Self {
         Self::with_limits(map, root, Limits::default())
     }
@@ -275,6 +313,7 @@ impl Documents {
         let now = Instant::now();
         let mut open = self.inner.open.lock().expect("pod stores lock");
         self.sweep(&mut open, now);
+        let directory = pod_directory(pod)?;
         if let Some(slot) = open.get_mut(pod) {
             slot.used = now;
             return Ok(Arc::clone(&slot.store));
@@ -297,7 +336,7 @@ impl Documents {
                 }
             }
         }
-        let (store, _handle) = DurableStore::open_shared(self.inner.root.join(pod))?;
+        let (store, _handle) = DurableStore::open_shared(self.inner.root.join(&directory))?;
         let writer = store
             .shared_writer()
             .ok_or_else(|| Error::Endpoint("the pod's store gave no writer".to_string()))?;

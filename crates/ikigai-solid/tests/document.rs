@@ -1308,3 +1308,39 @@ async fn a_condition_listing_tags_needs_read() {
     .await
     .unwrap();
 }
+
+#[test]
+fn every_pod_has_a_directory_of_its_own_on_every_file_system() {
+    use ikigai_solid::document::pod_directory;
+    let name = |pod: &str| pod_directory(pod).unwrap();
+    // An ordinary key stays readable.
+    assert_eq!(name("alice"), "alice");
+    assert_eq!(name("team-1.notes_x"), "team-1.notes_x");
+    assert_eq!(name("Alice"), "%41lice");
+    // Pairs a case-insensitive or normalizing file system would join get names that differ
+    // even after folding letter case: compared here as names, so the test holds on Linux too.
+    let nfc = "caf\u{e9}";
+    let nfd = "cafe\u{301}";
+    for (a, b) in [
+        ("alice", "Alice"),
+        ("ALICE", "Alice"),
+        (nfc, nfd),
+        ("%41lice", "Alice"),
+    ] {
+        assert_ne!(
+            name(a).to_ascii_lowercase(),
+            name(b).to_ascii_lowercase(),
+            "{a} and {b}"
+        );
+        assert!(name(a).is_ascii() && name(b).is_ascii());
+    }
+    // Over 255 bytes is refused, in words.
+    assert_eq!(name(&"a".repeat(255)).len(), 255);
+    let refused = pod_directory(&"\u{e9}".repeat(43)).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("needs a directory name of 258 bytes, and a file system allows at most 255"),
+        "{refused}"
+    );
+}
