@@ -70,7 +70,8 @@ DNS and certificate setup are outside the library.
   address"); more redirects than the limit (in words: "more than once", "more than twice", "more
   than 3 times"); a redirect without a usable Location (none, or one over the length limit); a profile
   before the token verified; an issuer this host does not trust; an issuer that failed recently;
-  too many sign-ins being checked at once; a status that is not a success; more than the size
+  too many sign-ins being checked at once; too many fetches already running to start this one
+  in time, which says the address was not asked and will be tried again; a status that is not a success; more than the size
   limit; longer than the time limit; a failed connection; an address or an issuer given with a
   user name or password (which the sentence does not repeat); a key set fetched again too soon.
   The numbers are read from the fetcher's `Limits`. Every sentence is pinned exactly by the same
@@ -154,3 +155,5 @@ output people read.
 
 - [WCAG 2.2](https://www.w3.org/TR/WCAG22/)
 - [ikigai-cli's ACCESSIBILITY.md](https://github.com/ikigai-rs/ikigai-cli/blob/main/ACCESSIBILITY.md), the model this file follows
+- 2026-12-30: the sentence for a fetch that found no place among those running, which does not
+  blame the address it never asked.

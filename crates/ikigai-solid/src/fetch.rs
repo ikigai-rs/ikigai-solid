@@ -16,14 +16,19 @@
 //! - **Only `https`**, port 443 unless the [`IssuerPolicy`] names another; 256 KiB and 5 seconds
 //!   per fetch (the redirects and every wait for a place included); no cookies, no credentials
 //!   sent, and an address or issuer given with a user name or password is refused.
-//! - **At most 4 addresses are tried.** Every address the name resolves to is checked; then the
-//!   first 4 are tried in order, each with an equal share of the time left to connect.
+//! - **At most 4 addresses are tried.** Every address the name resolves to is checked; then IPv6
+//!   and IPv4 addresses take turns, from the family of the first, in the resolver's order, and
+//!   the first 4 of that order are tried, each with an equal share of the time left to connect.
 //! - **Unauthenticated starts are limited.** Before a token has verified ([`Start::Unauthenticated`])
 //!   only an admitted issuer's discovery document and key set may be fetched; at most 4 such
 //!   fetches at once host-wide, at most 1 per issuer (the others wait for its result, at most 5
 //!   seconds for its place), and a failed issuer is refused for 60 seconds.
 //! - **Verified fetches are limited too**: at most 32 at once host-wide and 4 at once to one
-//!   remote host, since a fetch goes on after its caller leaves.
+//!   remote host, since a fetch goes on after its caller leaves. Each hop takes its places
+//!   before its name is looked up, so at most 32 such lookups run at once. A fetch whose 5
+//!   seconds run out while it waits for a place never asked its address: it fails with
+//!   [`FetchError::NoPlace`], which is not kept (nor does it start a key set's refresh
+//!   interval), and a remote host with no fetches is forgotten.
 //! - **Cache lifetime is capped**: profiles at the lesser of their expiry and 10 minutes,
 //!   discovery and key sets at the lesser of their expiry and 1 hour but at least 60 seconds
 //!   (an answer with no stated expiry, `no-store` or less is kept 60 seconds), failures 60
@@ -77,11 +82,12 @@ pub struct Limits {
     /// issuers recorded: 4,096. A full cache drops profiles and failures before discovery
     /// documents and key sets; a full record drops its oldest entry.
     pub max_entries: usize,
-    /// The most fetches at once, host-wide, after a token has verified: 32.
+    /// The most fetches at once, host-wide, after a token has verified: 32. A name is looked up
+    /// only once a place is taken.
     pub verified_at_once: usize,
     /// The most fetches at once to one remote host, after a token has verified: 4.
     pub per_host_at_once: usize,
-    /// The most of a name's checked addresses tried, in order, for one fetch: 4.
+    /// The most of a name's checked addresses tried for one fetch, IPv6 and IPv4 taking turns: 4.
     pub max_addresses: usize,
     /// The most bytes of answers and failures kept at once: 64 MiB.
     pub max_cache_bytes: usize,
@@ -560,7 +566,9 @@ impl Fetcher {
     /// must take the `jwks_uri` from the issuer's own discovery document.
     ///
     /// [`SystemResolver`] asks the system on a blocking thread: slow DNS can hold that thread
-    /// longer than [`Limits::timeout`], though the fetch itself gives up at the limit.
+    /// longer than [`Limits::timeout`], though the fetch itself gives up at the limit. A lookup
+    /// starts only inside a place, so at most [`Limits::verified_at_once`] plus
+    /// [`Limits::unauthenticated_at_once`] lookups are ever started at once by fetches.
     pub fn new(
         resolver: Arc<dyn Resolver>,
         transport: Arc<dyn Transport>,

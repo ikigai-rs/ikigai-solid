@@ -2398,3 +2398,44 @@ async fn a_lapsed_entry_gives_its_bytes_back() {
     let count = |u: &str| r.transport.calls().iter().filter(|(c, _)| c == u).count();
     assert_eq!(count("https://pub.example/jwks"), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_that_found_no_place_does_not_start_the_refresh_interval() {
+    let gate = Arc::new(Semaphore::new(0));
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        gate: Some(gate.clone()),
+        ..Default::default()
+    }
+    .ok("https://pub.example/card", "profile", DAY)
+    .ok("https://pub.example/jwks", "keys", DAY);
+    let limits = Limits {
+        per_host_at_once: 1,
+        ..Limits::default()
+    };
+    let r = Arc::new(rig_full(resolver, transport, Vec::new(), limits));
+    // A profile holds the host's one place for its whole 5 seconds.
+    let holder = {
+        let r = r.clone();
+        tokio::spawn(async move {
+            let card = url("https://pub.example/card");
+            r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await
+        })
+    };
+    while r.transport.calls().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let jwks = url("https://pub.example/jwks");
+    assert_eq!(
+        r.fetcher.refresh(&jwks, Start::Verified).await,
+        Err(FetchError::NoPlace(jwks.clone()))
+    );
+    assert!(matches!(
+        holder.await.unwrap(),
+        Err(FetchError::TimedOut(_))
+    ));
+    // The key set was never asked, so a refresh now is no refresh too soon.
+    gate.add_permits(10);
+    let got = r.fetcher.refresh(&jwks, Start::Verified).await.unwrap();
+    assert_eq!(&*got.body, b"keys");
+}
