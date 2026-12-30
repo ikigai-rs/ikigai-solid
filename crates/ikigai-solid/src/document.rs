@@ -741,8 +741,13 @@ impl Conditions {
         })
     }
 
-    fn any(&self) -> bool {
-        self.if_match.is_some() || self.if_none_match.is_some()
+    /// Whether a condition lists tags, so the current tags must be built. `*` needs only
+    /// whether the document exists.
+    fn lists_tags(&self) -> bool {
+        [&self.if_match, &self.if_none_match]
+            .into_iter()
+            .flatten()
+            .any(Condition::lists_tags)
     }
 
     /// Check against the current document's tags, one per face (`None` when it does not exist).
@@ -925,6 +930,13 @@ impl DocumentEndpoint {
             }
         };
         let triples = parse(&body, &content_type, base)?;
+        // A stored document has both faces: build the JSON-LD one before the write, and refuse
+        // a body it cannot be built from (an `rdf:JSON` literal that is not JSON, say). The
+        // Turtle face is built from any triples.
+        serialize(triples.clone(), JSON_LD).map_err(|e| Error::InvalidArgument {
+            name: ARG_CONTENT.to_string(),
+            detail: format!("unsupported: this body cannot be served as {JSON_LD}: {e}"),
+        })?;
         let conditions = Conditions::of(inv)?;
         let pod = self.0.pod(&target.pod)?;
         let (graph, name, capability) = (
@@ -938,7 +950,7 @@ impl DocumentEndpoint {
         let created = pod
             .writer
             .write(move |txn| -> std::result::Result<bool, TxError> {
-                let current = current_in(txn, &graph, conditions.any())?;
+                let current = current_in(txn, &graph, conditions.lists_tags())?;
                 // Creating needs Append on the container as well (WAC 1.0.0: "Creating a new
                 // resource requires acl:Append and/or acl:Write access to the container as well as
                 // acl:Write access to the (new) resource"). Write on the document was checked
@@ -977,7 +989,7 @@ impl DocumentEndpoint {
         let (graph, name) = (target.graph.clone(), target.name.clone());
         pod.writer
             .write(move |txn| -> std::result::Result<(), TxError> {
-                let current = current_in(txn, &graph, conditions.any())?;
+                let current = current_in(txn, &graph, conditions.lists_tags())?;
                 if current.is_none() {
                     return Err(TxError::Refused(Error::NotFound(format!(
                         "{name} does not exist"

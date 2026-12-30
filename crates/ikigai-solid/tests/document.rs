@@ -1235,3 +1235,22 @@ async fn if_none_match_compares_weakly_and_malformed_conditions_are_refused() {
         t
     );
 }
+
+#[tokio::test]
+async fn a_body_with_no_json_ld_face_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "nojson");
+    let body = "<#s> <urn:p> \"{\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> .\n";
+    let refused = put(&kernel, &owner, &name, TURTLE, body, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::InvalidArgument { name, detail }
+            if name == "content"
+                && detail.starts_with("unsupported: this body cannot be served as application/ld+json")),
+        "{refused}"
+    );
+    assert!(get(&kernel, &owner, &name, None).await.is_err());
+}
