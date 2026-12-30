@@ -72,6 +72,19 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
 /// in a check that is not public; use that check once it is published.
 pub const MAX_CONTEXT_TERMS: usize = 768;
 
+/// The most memory a parsed body may take, as the bytes of its terms plus
+/// [`TRIPLE_COST`] per triple: 64 MiB. A body is at most 16 MiB, but a prefix written once is
+/// copied into every term that uses it, and a triple costs far more in memory than its few
+/// bytes in the body, so a small body can expand far past its size. Counted while the parser
+/// runs, and refused as soon as it is passed.
+pub const MAX_PARSED_BYTES: usize = 64 << 20;
+
+/// The fixed cost counted for each parsed triple, besides its terms' bytes. Measured
+/// 2026-12-30 on aarch64: `size_of::<oxrdf::Triple>()` is 144 bytes, and each of a triple's
+/// three terms holds its text in an allocation of its own (16 bytes or more of allocator
+/// overhead each), so 192 is a floor, not an estimate.
+pub const TRIPLE_COST: usize = 192;
+
 /// The Turtle face, the default.
 pub const TURTLE: &str = "text/turtle";
 
@@ -558,6 +571,7 @@ fn read(body: &[u8], format: RdfFormat, base: &str) -> Result<Vec<Triple>> {
         .with_base_iri(base)
         .map_err(|e| Error::Endpoint(format!("the document's address is not a base: {e}")))?;
     let mut triples = Vec::new();
+    let mut cost = 0usize;
     for quad in parser.for_slice(body) {
         let quad: Quad = quad.map_err(|e| Error::InvalidArgument {
             name: ARG_CONTENT.to_string(),
@@ -570,9 +584,40 @@ fn read(body: &[u8], format: RdfFormat, base: &str) -> Result<Vec<Triple>> {
                     .to_string(),
             });
         }
+        cost = cost
+            .saturating_add(TRIPLE_COST)
+            .saturating_add(term_bytes(&quad));
+        if cost > MAX_PARSED_BYTES {
+            return Err(Error::OverBudget {
+                detail: format!(
+                    "a document may take at most {MAX_PARSED_BYTES} bytes once read, and this \
+                     body takes more; nothing was written"
+                ),
+            });
+        }
         triples.push(Triple::from(quad));
     }
     Ok(triples)
+}
+
+/// The bytes of a quad's terms, as they are held once parsed.
+fn term_bytes(quad: &Quad) -> usize {
+    let subject = match &quad.subject {
+        oxrdf::NamedOrBlankNode::NamedNode(node) => node.as_str().len(),
+        oxrdf::NamedOrBlankNode::BlankNode(node) => node.as_str().len(),
+    };
+    let object = match &quad.object {
+        Term::NamedNode(node) => node.as_str().len(),
+        Term::BlankNode(node) => node.as_str().len(),
+        Term::Literal(literal) => {
+            literal.value().len()
+                + literal.language().map_or(0, str::len)
+                + literal.datatype().as_str().len()
+        }
+        #[allow(unreachable_patterns)]
+        _ => quad.object.to_string().len(),
+    };
+    subject + quad.predicate.as_str().len() + object
 }
 
 /// A write condition, as `If-Match` or `If-None-Match` carries it.

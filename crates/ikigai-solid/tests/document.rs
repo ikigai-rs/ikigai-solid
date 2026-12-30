@@ -1098,3 +1098,58 @@ async fn many_blank_nodes_are_read_and_replaced_in_linear_time() {
     let elapsed = started.elapsed();
     assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
 }
+
+#[test]
+fn a_triple_costs_at_least_its_stated_size() {
+    // The figure beside TRIPLE_COST: the triple itself, before its terms' allocations.
+    let size = std::mem::size_of::<oxrdf::Triple>();
+    println!("size_of::<oxrdf::Triple>() = {size}");
+    assert!(ikigai_solid::document::TRIPLE_COST >= size, "{size}");
+}
+
+#[tokio::test]
+async fn a_small_body_that_expands_past_the_budget_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "expands");
+    let over = |refused: Error| {
+        assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "a document may take at most {} bytes once read",
+                ikigai_solid::document::MAX_PARSED_BYTES
+            )),
+            "{refused}"
+        );
+    };
+    // One long prefix used many times: about 200 KB of body, a copy of the 100 KB prefix in
+    // each of 1,000 terms.
+    let long = "a".repeat(100_000);
+    let mut body = format!("@prefix p: <http://example.org/{long}/> .\n<#s> <urn:p> ");
+    body.push_str(
+        &(0..1_000)
+            .map(|i| format!("p:o{i}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    body.push_str(" .\n");
+    assert!(body.len() < 200_000);
+    over(
+        put(&kernel, &owner, &name, TURTLE, &body, &[])
+            .await
+            .unwrap_err(),
+    );
+    // Many tiny repeated triples: two bytes of body each.
+    let mut body = String::from("<#s> <urn:p> ");
+    body.push_str(&vec!["0"; 400_000].join(","));
+    body.push_str(" .\n");
+    assert!(body.len() < 1 << 20);
+    over(
+        put(&kernel, &owner, &name, TURTLE, &body, &[])
+            .await
+            .unwrap_err(),
+    );
+    // Nothing was written.
+    assert!(get(&kernel, &owner, &name, None).await.is_err());
+}
