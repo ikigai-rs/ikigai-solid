@@ -1234,3 +1234,30 @@ impl Endpoint for DocumentEndpoint {
             )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_set_of_stores_in_use_is_refused_in_plain_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = NameMap::by_host(&[
+            ("alice", "alice.pods.example", &[][..]),
+            ("bob", "bob.pods.example", &[]),
+        ])
+        .unwrap();
+        let limits = Limits {
+            max_open: 1,
+            idle: Duration::from_secs(3600),
+        };
+        let documents = Documents::with_limits(map, dir.path(), limits).unwrap();
+        // Holding alice's store is what a request in progress does.
+        let _alice = documents.pod("alice").unwrap();
+        let refused = documents.pod("bob").err().expect("refused");
+        assert_eq!(
+            refused.to_string(),
+            "unavailable: all 1 open pod stores are in use; try again shortly"
+        );
+    }
+}

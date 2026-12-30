@@ -1050,8 +1050,59 @@ async fn document_sentences_are_plain_words() {
                 .to_string(),
         ),
         (
-            said(delete(&kernel, &owner, &name, &[]).await),
-            format!("deleted {name}"),
+            // A read scope, on another pod: the kernel passes the family, the mount refuses.
+            said(
+                get(
+                    &kernel,
+                    &Capability::scoped(scopes(&[Mode::Read], BOB_ROOT)),
+                    &name,
+                    None,
+                )
+                .await,
+            ),
+            format!("denied: {name} needs read access, which this request does not have"),
+        ),
+        (
+            said(delete(&kernel, &owner, &doc("alice", "absent"), &[]).await),
+            "not found: urn:solid:document:pod:alice:path:absent does not exist".to_string(),
+        ),
+        (
+            said(kernel.issue(request(Verb::Exists, &name), &owner).await),
+            "unsupported: a document answers Source, Sink and Delete, not Exists".to_string(),
+        ),
+        (
+            said(
+                put(
+                    &kernel,
+                    &owner,
+                    &name,
+                    JSON_LD,
+                    &context_chain(MAX_CONTEXT_TERMS + 1),
+                    &[],
+                )
+                .await,
+            ),
+            format!(
+                "over budget: a JSON-LD document's contexts may define at most \
+                 {MAX_CONTEXT_TERMS} terms, and this body defines {}; nothing was written",
+                MAX_CONTEXT_TERMS + 1
+            ),
+        ),
+        (
+            said(
+                put(
+                    &kernel,
+                    &owner,
+                    &name,
+                    TURTLE,
+                    &format!("<#s> <urn:p> {} .", vec!["0"; 400_000].join(",")),
+                    &[],
+                )
+                .await,
+            ),
+            "over budget: a document may take at most 67108864 bytes once read, and this body \
+             takes more; nothing was written"
+                .to_string(),
         ),
     ];
     for (said, expected) in pairs {
@@ -1062,6 +1113,40 @@ async fn document_sentences_are_plain_words() {
         unreadable
             .starts_with("invalid argument `content`: unreadable: the body is not valid RDF: "),
         "{unreadable}"
+    );
+    for (value, why) in [
+        ("*, \"a\"", "* stands alone, never in a list"),
+        ("abc", "an entity tag is quoted"),
+        ("\"a b\"", "an entity tag holds a character it may not"),
+        ("\"open", "an entity tag is not closed"),
+        ("\"a\" \"b\"", "entity tags are separated by commas"),
+        ("", "the list holds no entity tag"),
+    ] {
+        assert_eq!(
+            said(put(&kernel, &owner, &name, TURTLE, CARD, &[("if-match", value)]).await),
+            format!(
+                "invalid argument `if-match`: malformed: {why}; send * or a list of quoted \
+                 entity tags"
+            )
+        );
+    }
+    let no_face = said(
+        put(
+            &kernel,
+            &owner,
+            &name,
+            TURTLE,
+            "<#s> <urn:p> \"{\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> .",
+            &[],
+        )
+        .await,
+    );
+    assert!(
+        no_face.starts_with(
+            "invalid argument `content`: unsupported: this body cannot be served as \
+             application/ld+json: "
+        ),
+        "{no_face}"
     );
     let large = "x".repeat(MAX_DOCUMENT_BYTES + 1);
     assert_eq!(
