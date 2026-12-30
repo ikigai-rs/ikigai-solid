@@ -1,0 +1,949 @@
+//! A pod's RDF documents: `Source`, `Sink` and `Delete` on
+//! `urn:solid:document:pod:{pod}:path:{path}` (build item B2, part 1: RDF documents only).
+//!
+//! **One store per pod** (the note's decisions 13 and 19). [`Documents`] owns one ikigai-store
+//! [`DurableStore`] per pod as a library value, each in its own directory `{root}/{pod}` under a
+//! root the operator names. A pod's store is opened when a request for it arrives and closed
+//! when it has been idle ([`Limits::idle`]), and at most [`Limits::max_open`] are open at once.
+//! A pod the [`NameMap`] does not hold is refused before any directory is made, and the map's
+//! own rules on pod keys (one segment, no `/`, `:`, `.` or `..`) keep every directory under the
+//! root. ikigai-store 0.7.3 leaves an old log behind on each opening (ledger #5439), so a store
+//! stays open across requests rather than being opened for each.
+//!
+//! **One named graph per document**, named by the document's own name. The time of each
+//! document's last write is kept beside it in the pod store's default graph, which no request
+//! reads or writes, and is what makes a document exist (an empty document has no triples).
+//!
+//! **Who may** (the note's "Scopes keyed by the governing region"). A request is checked as the
+//! (region, mode) pairs it needs, each as the exact scope
+//! `urn:cap:solid:{mode}:inherited:{container}` or `urn:cap:solid:{mode}:own:{resource}`. Until
+//! access lists are read (ledger #5430), every document is governed by its pod's root container
+//! ([`governing_region`] is the one place that decides it). Write includes Append.
+//!
+//! | Verb | Needs |
+//! |---|---|
+//! | `Source` | Read on the document |
+//! | `Sink`, replacing | Write on the document |
+//! | `Sink`, creating | Append on its container and Write on the document |
+//! | `Delete` | Write on the document and Write on its container |
+//!
+//! Every check that does not depend on the document's existence runs before the store is
+//! opened, so a refusal never says whether the document exists.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use ikigai_core::{
+    ActionSpec, ArgRef, ArgSpec, Bindings, Capability, ContentHasher, Description, Endpoint,
+    EndpointSpace, Error, FailureClass, Grammar, Invocation, Iri, ReprType, Representation, Result,
+    Verb,
+};
+use ikigai_store::{DurableStore, SharedWriter, StorageError, Store, Transaction};
+use oxrdf::{
+    GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad, Term,
+    Triple,
+};
+use oxrdfio::{RdfFormat, RdfParser};
+
+use crate::NameMap;
+
+/// Every document's name starts with this.
+pub const DOCUMENT_PREFIX: &str = "urn:solid:document:pod:";
+
+/// The most bytes one document's body may hold: 16 MiB, the note's per-document bound for an
+/// RDF document (section 5, "Quotas"). Checked before the body is parsed.
+pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
+
+/// The Turtle face, the default.
+pub const TURTLE: &str = "text/turtle";
+
+/// The JSON-LD face.
+pub const JSON_LD: &str = "application/ld+json";
+
+/// The argument naming the face a `Source` serves.
+pub const ARG_AS: &str = "as";
+/// The argument a `Sink` reads its body from, as ikigai-web 0.8.2 passes it.
+pub const ARG_CONTENT: &str = "content";
+/// The body's media type, as ikigai-web 0.8.2 passes the `Content-Type` header.
+pub const ARG_CONTENT_TYPE: &str = "content-type";
+/// `If-Match`: the write goes ahead only while the document's current `ETag`, in some face, is
+/// one of these (or, for `*`, while it exists). The name ikigai-fs uses; ikigai-web 0.8.2 passes
+/// no condition to an endpoint (it compares at the door, before the write), so the door will
+/// need to pass the header's value under this name for the comparison to be part of the write.
+pub const ARG_IF_MATCH: &str = "if-match";
+/// `If-None-Match`: the write goes ahead only while no face's current `ETag` is one of these
+/// (or, for `*`, while the document does not exist).
+pub const ARG_IF_NONE_MATCH: &str = "if-none-match";
+
+/// The predicate, in a pod store's default graph, of each document's last write time in
+/// milliseconds since 1970 (UTC). The default graph is never served.
+const MODIFIED: &str = "urn:solid:term:modified-millis";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+
+/// A mode of access, as Web Access Control names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Read,
+    Append,
+    Write,
+    Control,
+}
+
+impl Mode {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Append => "append",
+            Self::Write => "write",
+            Self::Control => "control",
+        }
+    }
+}
+
+/// The region of a pod one access list governs: the resource its own list covers, or the
+/// container whose list's defaults pass down to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Region {
+    /// `acl:accessTo` in the resource's own list.
+    Own(String),
+    /// `acl:default` in the container's list.
+    Inherited(String),
+}
+
+impl Region {
+    /// The exact scope that grants `mode` on this region.
+    pub fn scope(&self, mode: Mode) -> String {
+        match self {
+            Self::Own(name) => format!("urn:cap:solid:{}:own:{name}", mode.word()),
+            Self::Inherited(name) => format!("urn:cap:solid:{}:inherited:{name}", mode.word()),
+        }
+    }
+}
+
+/// The region that governs `name`, a document or container of `pod`.
+///
+/// Access lists are not read yet (ledger #5430), so every resource of a pod is governed by the
+/// pod's root container, `urn:solid:document:pod:{pod}:path:`. #5430 replaces only this.
+pub fn governing_region(pod: &str, _name: &str) -> Region {
+    Region::Inherited(format!("{DOCUMENT_PREFIX}{pod}:path:"))
+}
+
+/// Whether `capability` grants `mode` on `region`. Write includes Append (WAC 1.0: "`acl:Write`
+/// ... includes `acl:Append`" is how the note states it, section 2).
+pub fn permits(capability: &Capability, mode: Mode, region: &Region) -> bool {
+    capability.allows(&region.scope(mode))
+        || (mode == Mode::Append && capability.allows(&region.scope(Mode::Write)))
+}
+
+/// How many pod stores may be open, and how long one may sit idle before it is closed.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// At most this many stores are open at once. Opening one more closes the one idle longest;
+    /// when every open store is in use, the request is refused as `Unavailable`.
+    pub max_open: usize,
+    /// A store unused this long is closed by the next request, or by
+    /// [`Documents::close_idle`].
+    pub idle: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_open: 64,
+            idle: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+/// One open pod store.
+struct PodStore {
+    /// Held so the store is closed only when this is dropped.
+    _store: DurableStore,
+    writer: SharedWriter,
+}
+
+impl PodStore {
+    fn handle(&self) -> &Arc<Store> {
+        self.writer.store()
+    }
+}
+
+struct Slot {
+    store: Arc<PodStore>,
+    used: Instant,
+}
+
+struct Inner {
+    map: NameMap,
+    root: PathBuf,
+    limits: Limits,
+    open: Mutex<HashMap<String, Slot>>,
+}
+
+/// The document mount: a pod's RDF documents, one store per pod. `Clone` shares the stores.
+#[derive(Clone)]
+pub struct Documents {
+    inner: Arc<Inner>,
+}
+
+impl Documents {
+    /// The documents of the pods `map` holds, each pod's store in `{root}/{pod}`.
+    pub fn new(map: NameMap, root: impl Into<PathBuf>) -> Self {
+        Self::with_limits(map, root, Limits::default())
+    }
+
+    /// [`new`](Self::new) with other [`Limits`]. A `max_open` of 0 is taken as 1.
+    pub fn with_limits(map: NameMap, root: impl Into<PathBuf>, limits: Limits) -> Self {
+        let limits = Limits {
+            max_open: limits.max_open.max(1),
+            ..limits
+        };
+        Self {
+            inner: Arc::new(Inner {
+                map,
+                root: root.into(),
+                limits,
+                open: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// The space a host mounts: every name under [`DOCUMENT_PREFIX`].
+    pub fn space(&self) -> EndpointSpace {
+        EndpointSpace::new().bind(DocumentGrammar, DocumentEndpoint(self.clone()))
+    }
+
+    /// How many pod stores are open now.
+    pub fn open_count(&self) -> usize {
+        self.inner.open.lock().expect("pod stores lock").len()
+    }
+
+    /// Close every pod store idle for [`Limits::idle`] or longer and not in use. Returns how
+    /// many were closed. A host may call this on a timer; every request also does it.
+    pub fn close_idle(&self) -> usize {
+        let mut open = self.inner.open.lock().expect("pod stores lock");
+        self.sweep(&mut open, Instant::now())
+    }
+
+    fn sweep(&self, open: &mut HashMap<String, Slot>, now: Instant) -> usize {
+        let before = open.len();
+        let idle = self.inner.limits.idle;
+        open.retain(|_, slot| {
+            Arc::strong_count(&slot.store) > 1 || now.duration_since(slot.used) < idle
+        });
+        before - open.len()
+    }
+
+    /// The pod's store, opened if it is not open. `pod` must be one the map holds.
+    fn pod(&self, pod: &str) -> Result<Arc<PodStore>> {
+        let now = Instant::now();
+        let mut open = self.inner.open.lock().expect("pod stores lock");
+        self.sweep(&mut open, now);
+        if let Some(slot) = open.get_mut(pod) {
+            slot.used = now;
+            return Ok(Arc::clone(&slot.store));
+        }
+        if open.len() >= self.inner.limits.max_open {
+            let oldest = open
+                .iter()
+                .filter(|(_, slot)| Arc::strong_count(&slot.store) == 1)
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    open.remove(&key);
+                }
+                None => {
+                    return Err(Error::Unavailable(format!(
+                        "all {} open pod stores are in use; try again shortly",
+                        self.inner.limits.max_open
+                    )))
+                }
+            }
+        }
+        let (store, _handle) = DurableStore::open_shared(self.inner.root.join(pod))?;
+        let writer = store
+            .shared_writer()
+            .ok_or_else(|| Error::Endpoint("the pod's store gave no writer".to_string()))?;
+        let store = Arc::new(PodStore {
+            _store: store,
+            writer,
+        });
+        open.insert(
+            pod.to_string(),
+            Slot {
+                store: Arc::clone(&store),
+                used: now,
+            },
+        );
+        Ok(store)
+    }
+
+    /// When the document `name` was last written, for the door's `Last-Modified`. Checked as a
+    /// read, before existence is told; `Ok(None)` when it does not exist. A read never changes it.
+    pub fn last_modified(&self, capability: &Capability, name: &str) -> Result<Option<SystemTime>> {
+        let target = Target::parse(name)?;
+        target.require(capability, Mode::Read, &target.region())?;
+        self.known(&target)?;
+        let pod = self.pod(&target.pod)?;
+        Ok(modified(pod.handle(), &target.graph)?.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)))
+    }
+
+    /// The canonical `https` address of `target`, which also checks that the map holds its pod
+    /// and that its path is one the map would give out. Refused before any store is opened.
+    fn known(&self, target: &Target) -> Result<String> {
+        self.inner.map.url(&target.name).ok_or_else(|| {
+            Error::NotFound(format!(
+                "{} names no document this server serves",
+                target.name
+            ))
+        })
+    }
+}
+
+/// A request's target, split into its pod and path.
+struct Target {
+    name: String,
+    pod: String,
+    path: String,
+    graph: NamedNode,
+}
+
+impl Target {
+    fn parse(name: &str) -> Result<Self> {
+        let not_a_name = || Error::NotFound(format!("{name} names no document this server serves"));
+        let rest = name.strip_prefix(DOCUMENT_PREFIX).ok_or_else(not_a_name)?;
+        let (pod, path) = rest.split_once(":path:").ok_or_else(not_a_name)?;
+        if pod.is_empty() {
+            return Err(not_a_name());
+        }
+        Ok(Self {
+            name: name.to_string(),
+            pod: pod.to_string(),
+            path: path.to_string(),
+            graph: NamedNode::new(name).map_err(|_| not_a_name())?,
+        })
+    }
+
+    fn is_container(&self) -> bool {
+        self.path.is_empty() || self.path.ends_with('/')
+    }
+
+    fn region(&self) -> Region {
+        governing_region(&self.pod, &self.name)
+    }
+
+    /// The container the document is a member of.
+    fn container(&self) -> String {
+        let trimmed = self.path.trim_end_matches('/');
+        let parent = match trimmed.rfind('/') {
+            Some(i) => &trimmed[..=i],
+            None => "",
+        };
+        format!("{DOCUMENT_PREFIX}{}:path:{parent}", self.pod)
+    }
+
+    fn container_region(&self) -> Region {
+        governing_region(&self.pod, &self.container())
+    }
+
+    /// Refuse unless `capability` grants `mode` on `region`. The words name the request's own
+    /// target and the mode, and nothing about what the pod holds.
+    fn require(&self, capability: &Capability, mode: Mode, region: &Region) -> Result<()> {
+        if permits(capability, mode, region) {
+            Ok(())
+        } else {
+            Err(Error::Denied(
+                format!(
+                    "{} needs {} access, which this request does not have",
+                    self.name,
+                    mode.word()
+                )
+                .into(),
+            ))
+        }
+    }
+}
+
+/// The last write time of `graph`, from the pod store's default graph.
+fn modified(store: &Store, graph: &NamedNode) -> Result<Option<u64>> {
+    let predicate = NamedNodeRef::new_unchecked(MODIFIED);
+    for quad in store.quads_for_pattern(
+        Some(graph.as_ref().into()),
+        Some(predicate),
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        let quad = quad.map_err(storage)?;
+        if let Term::Literal(literal) = quad.object {
+            return Ok(literal.value().parse().ok());
+        }
+    }
+    Ok(None)
+}
+
+fn storage(error: StorageError) -> Error {
+    Error::Unavailable(format!("the pod's store failed: {error}"))
+}
+
+/// The triples of one document's graph.
+fn triples_of(store: &Store, graph: &NamedNode) -> Result<Vec<Triple>> {
+    store
+        .quads_for_pattern(None, None, None, Some(graph.as_ref().into()))
+        .map(|quad| quad.map(Triple::from).map_err(storage))
+        .collect()
+}
+
+/// The faces this mount serves, by `as`.
+fn face(requested: Option<&str>) -> Result<&'static str> {
+    match requested.map(media_base) {
+        None | Some(TURTLE) => Ok(TURTLE),
+        Some(JSON_LD) => Ok(JSON_LD),
+        Some(other) => Err(Error::InvalidArgument {
+            name: ARG_AS.to_string(),
+            detail: format!(
+                "not acceptable: {other} is not served; a document is served as {TURTLE} or \
+                 {JSON_LD}"
+            ),
+        }),
+    }
+}
+
+fn media_base(media: &str) -> &str {
+    media.split(';').next().unwrap_or(media).trim()
+}
+
+/// Serialize one document's triples in `face`. The same triples give the same bytes: they are
+/// put in a canonical order with canonical blank-node labels first.
+fn serialize(triples: Vec<Triple>, face: &str) -> Result<Vec<u8>> {
+    let triples = ikigai_rdf::canonical_triples(triples, |_| false);
+    if face == JSON_LD {
+        let dataset: oxrdf::Dataset = triples
+            .into_iter()
+            .map(|t| t.in_graph(GraphName::DefaultGraph))
+            .collect();
+        ikigai_jsonld::from_rdf(&dataset)
+            .map(String::into_bytes)
+            .map_err(|e| {
+                Error::Endpoint(format!("the document could not be written as JSON-LD: {e}"))
+            })
+    } else {
+        ikigai_rdf::serialize_turtle(triples, &Default::default())
+    }
+}
+
+/// The strong `ETag` of `bytes` served as `face`: the rule ikigai-web 0.8.2 uses for every
+/// answer it serves (`"<hex of blake3(canonical type, 0x00, content id)>"`), so the tag a
+/// client was sent is the one a condition is compared with.
+pub fn etag(face: &str, bytes: &[u8]) -> String {
+    let mut hasher = ContentHasher::new();
+    hasher.update(ReprType::new(face).canonical().as_bytes());
+    hasher.update(&[0]);
+    hasher.update(ikigai_core::ContentId::of(bytes).as_bytes());
+    let id = hasher.finish().to_string();
+    format!("\"{}\"", id.trim_start_matches("b3:"))
+}
+
+/// Parse a body of `content_type` into the triples of a document at `base`. The size is
+/// checked by the caller, the nesting here, both before the parser runs.
+fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
+    let format = match media_base(content_type) {
+        TURTLE => RdfFormat::Turtle,
+        JSON_LD => RdfFormat::from_media_type(JSON_LD).expect("ld+json is a known media type"),
+        other => {
+            return Err(Error::InvalidArgument {
+                name: ARG_CONTENT_TYPE.to_string(),
+                detail: format!(
+                    "unsupported: a document is written as {TURTLE} or {JSON_LD}, not {other}"
+                ),
+            })
+        }
+    };
+    if format == RdfFormat::Turtle {
+        ikigai_rdf::check_turtle_nesting(&String::from_utf8_lossy(body), ARG_CONTENT)?;
+        return read(body, format, base);
+    }
+    ikigai_jsonld::check_json_nesting(body, ARG_CONTENT)?;
+    // JSON-LD's expansion recurses once per nested object, so it runs on a thread with the
+    // stack ikigai-jsonld sizes for its bound. No document loader is given to the parser, so
+    // a remote context is never fetched: it is refused as a parse error.
+    let (body, base) = (body.to_vec(), base.to_string());
+    std::thread::Builder::new()
+        .name("ikigai-solid-jsonld".into())
+        .stack_size(ikigai_jsonld::JSON_LD_STACK)
+        .spawn(move || read(&body, format, &base))
+        .map_err(|e| Error::Unavailable(format!("no thread to parse the document on: {e}")))?
+        .join()
+        .map_err(|_| Error::Endpoint("the JSON-LD parser stopped".to_string()))?
+}
+
+fn read(body: &[u8], format: RdfFormat, base: &str) -> Result<Vec<Triple>> {
+    let parser = RdfParser::from_format(format)
+        .with_base_iri(base)
+        .map_err(|e| Error::Endpoint(format!("the document's address is not a base: {e}")))?;
+    let mut triples = Vec::new();
+    for quad in parser.for_slice(body) {
+        let quad: Quad = quad.map_err(|e| Error::InvalidArgument {
+            name: ARG_CONTENT.to_string(),
+            detail: format!("unreadable: the body is not valid RDF: {e}"),
+        })?;
+        if quad.graph_name != GraphName::DefaultGraph {
+            return Err(Error::InvalidArgument {
+                name: ARG_CONTENT.to_string(),
+                detail: "unsupported: a document holds one graph, and this body names another"
+                    .to_string(),
+            });
+        }
+        triples.push(Triple::from(quad));
+    }
+    Ok(triples)
+}
+
+/// A write condition, as `If-Match` or `If-None-Match` carries it.
+enum Condition {
+    Any,
+    Tags(Vec<String>),
+}
+
+impl Condition {
+    fn parse(value: &str) -> Self {
+        if value.trim() == "*" {
+            return Self::Any;
+        }
+        Self::Tags(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    /// Whether the current document matches, by strong comparison (RFC 9110 section 13.1.1
+    /// and 13.1.2 use strong comparison for `If-Match`; a weak tag never matches a write).
+    fn matches(&self, current: Option<&[String]>) -> bool {
+        match (self, current) {
+            (_, None) => false,
+            (Self::Any, Some(_)) => true,
+            (Self::Tags(tags), Some(current)) => tags.iter().any(|tag| current.contains(tag)),
+        }
+    }
+}
+
+struct Conditions {
+    if_match: Option<Condition>,
+    if_none_match: Option<Condition>,
+}
+
+impl Conditions {
+    fn of(inv: &Invocation<'_>) -> Result<Self> {
+        Ok(Self {
+            if_match: inv.optional_str(ARG_IF_MATCH)?.map(Condition::parse),
+            if_none_match: inv.optional_str(ARG_IF_NONE_MATCH)?.map(Condition::parse),
+        })
+    }
+
+    fn any(&self) -> bool {
+        self.if_match.is_some() || self.if_none_match.is_some()
+    }
+
+    /// Check against the current document's tags, one per face (`None` when it does not exist).
+    fn check(&self, name: &str, current: Option<&[String]>) -> Result<()> {
+        if let Some(condition) = &self.if_match {
+            if !condition.matches(current) {
+                return Err(Error::Conflict(format!(
+                    "{name} has changed or does not exist, so the If-Match condition failed; \
+                     nothing was written"
+                )));
+            }
+        }
+        if let Some(condition) = &self.if_none_match {
+            if condition.matches(current) {
+                return Err(Error::Conflict(format!(
+                    "{name} matches the If-None-Match condition; nothing was written"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An error inside a store transaction: the store's, or the request's own refusal.
+enum TxError {
+    Storage(StorageError),
+    Refused(Error),
+}
+
+impl From<StorageError> for TxError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl From<TxError> for Error {
+    fn from(error: TxError) -> Self {
+        match error {
+            TxError::Storage(error) => storage(error),
+            TxError::Refused(error) => error,
+        }
+    }
+}
+
+/// Inside a transaction: whether the document exists, and its current tags when asked.
+fn current_in(
+    txn: &Transaction<'_>,
+    graph: &NamedNode,
+    tags: bool,
+) -> std::result::Result<Option<Vec<String>>, TxError> {
+    let predicate = NamedNodeRef::new_unchecked(MODIFIED);
+    let subject: NamedOrBlankNodeRef<'_> = graph.as_ref().into();
+    let exists = txn
+        .quads_for_pattern(
+            Some(subject),
+            Some(predicate),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        )
+        .next()
+        .transpose()?
+        .is_some();
+    if !exists {
+        return Ok(None);
+    }
+    if !tags {
+        return Ok(Some(Vec::new()));
+    }
+    let triples = txn
+        .quads_for_pattern(None, None, None, Some(graph.as_ref().into()))
+        .map(|quad| quad.map(Triple::from))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut current = Vec::new();
+    for face in [TURTLE, JSON_LD] {
+        let bytes = serialize(triples.clone(), face).map_err(TxError::Refused)?;
+        current.push(etag(face, &bytes));
+    }
+    Ok(Some(current))
+}
+
+/// Remove the document's triples and its time, inside a transaction.
+fn clear_in(txn: &mut Transaction<'_>, graph: &NamedNode) -> std::result::Result<(), TxError> {
+    txn.clear_graph(graph.as_ref())?;
+    let predicate = NamedNodeRef::new_unchecked(MODIFIED);
+    let subject: NamedOrBlankNodeRef<'_> = graph.as_ref().into();
+    let times: Vec<Quad> = txn
+        .quads_for_pattern(
+            Some(subject),
+            Some(predicate),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        )
+        .collect::<std::result::Result<_, _>>()?;
+    for quad in &times {
+        txn.remove(quad);
+    }
+    Ok(())
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Matches every name under [`DOCUMENT_PREFIX`], the empty path (a pod's root) included.
+struct DocumentGrammar;
+
+impl Grammar for DocumentGrammar {
+    fn match_iri(&self, iri: &Iri) -> Option<Bindings> {
+        let rest = iri.as_str().strip_prefix(DOCUMENT_PREFIX)?;
+        let (pod, path) = rest.split_once(":path:")?;
+        let mut bindings = Bindings::new();
+        bindings.insert("pod", pod);
+        bindings.insert("path", path);
+        Some(bindings)
+    }
+
+    fn pattern(&self) -> String {
+        format!("{DOCUMENT_PREFIX}{{pod}}:path:{{path}}")
+    }
+}
+
+struct DocumentEndpoint(Documents);
+
+impl DocumentEndpoint {
+    fn source(&self, inv: &Invocation<'_>, target: &Target) -> Result<Representation> {
+        let face = face(inv.optional_str(ARG_AS)?)?;
+        let pod = self.0.pod(&target.pod)?;
+        if modified(pod.handle(), &target.graph)?.is_none() {
+            return Err(Error::NotFound(format!("{} does not exist", target.name)));
+        }
+        let bytes = serialize(triples_of(pod.handle(), &target.graph)?, face)?;
+        Ok(Representation::new(ReprType::new(face), bytes))
+    }
+
+    async fn body(inv: &Invocation<'_>) -> Result<Vec<u8>> {
+        let too_large = |seen: usize| Error::OverBudget {
+            detail: format!(
+                "a document may hold at most {MAX_DOCUMENT_BYTES} bytes, and this body has at \
+                 least {seen}; nothing was written"
+            ),
+        };
+        match inv.request.args.get(ARG_CONTENT) {
+            Some(ArgRef::Inline(bytes)) if bytes.len() > MAX_DOCUMENT_BYTES => {
+                Err(too_large(bytes.len()))
+            }
+            Some(ArgRef::Inline(bytes)) => Ok(bytes.clone()),
+            Some(_) => {
+                let body = inv.content_body(ARG_CONTENT).await?;
+                match body.collect(MAX_DOCUMENT_BYTES).await {
+                    Ok(bytes) => Ok(bytes.to_vec()),
+                    Err(Error::OverBudget { .. }) => Err(too_large(MAX_DOCUMENT_BYTES + 1)),
+                    Err(other) => Err(other),
+                }
+            }
+            None => Err(Error::MissingArgument(ARG_CONTENT.to_string())),
+        }
+    }
+
+    async fn sink(
+        &self,
+        inv: &Invocation<'_>,
+        target: &Target,
+        base: &str,
+    ) -> Result<Representation> {
+        // Solid Protocol 0.11.0, section 5.2: "Servers MUST reject PUT, POST and PATCH requests
+        // without the Content-Type header with a status code of 400."
+        let content_type = inv
+            .optional_str(ARG_CONTENT_TYPE)?
+            .ok_or_else(|| Error::InvalidArgument {
+                name: ARG_CONTENT_TYPE.to_string(),
+                detail: format!("missing: say the body's type, {TURTLE} or {JSON_LD}"),
+            })?
+            .to_string();
+        let body = Self::body(inv).await?;
+        let triples = parse(&body, &content_type, base)?;
+        let conditions = Conditions::of(inv)?;
+        let pod = self.0.pod(&target.pod)?;
+        let (graph, name, capability) = (
+            target.graph.clone(),
+            target.name.clone(),
+            inv.capability.clone(),
+        );
+        let container = target.container_region();
+        let check_name = target.name.clone();
+        let check = Target::parse(&check_name)?;
+        let created = pod
+            .writer
+            .write(move |txn| -> std::result::Result<bool, TxError> {
+                let current = current_in(txn, &graph, conditions.any())?;
+                // Creating needs Append on the container as well (WAC 1.0.0: "Creating a new
+                // resource requires acl:Append and/or acl:Write access to the container as well as
+                // acl:Write access to the (new) resource"). Write on the document was checked
+                // before the store was opened.
+                if current.is_none() {
+                    check
+                        .require(&capability, Mode::Append, &container)
+                        .map_err(TxError::Refused)?;
+                }
+                conditions
+                    .check(&name, current.as_deref())
+                    .map_err(TxError::Refused)?;
+                clear_in(txn, &graph)?;
+                let graph_name = GraphName::NamedNode(graph.clone());
+                for triple in &triples {
+                    txn.insert(&triple.clone().in_graph(graph_name.clone()));
+                }
+                txn.insert(&Quad::new(
+                    graph.clone(),
+                    NamedNode::new_unchecked(MODIFIED),
+                    Literal::new_typed_literal(
+                        now_millis().to_string(),
+                        NamedNode::new_unchecked(XSD_INTEGER),
+                    ),
+                    GraphName::DefaultGraph,
+                ));
+                Ok(current.is_none())
+            })?;
+        let verb = if created { "created" } else { "replaced" };
+        Ok(ack(format!("{verb} {}", target.name)))
+    }
+
+    fn delete(&self, inv: &Invocation<'_>, target: &Target) -> Result<Representation> {
+        let conditions = Conditions::of(inv)?;
+        let pod = self.0.pod(&target.pod)?;
+        let (graph, name) = (target.graph.clone(), target.name.clone());
+        pod.writer
+            .write(move |txn| -> std::result::Result<(), TxError> {
+                let current = current_in(txn, &graph, conditions.any())?;
+                if current.is_none() {
+                    return Err(TxError::Refused(Error::NotFound(format!(
+                        "{name} does not exist"
+                    ))));
+                }
+                conditions
+                    .check(&name, current.as_deref())
+                    .map_err(TxError::Refused)?;
+                clear_in(txn, &graph)
+            })?;
+        Ok(ack(format!("deleted {}", target.name)))
+    }
+}
+
+fn ack(text: String) -> Representation {
+    Representation::new(ReprType::new("text/plain;charset=utf-8"), text.into_bytes())
+}
+
+#[async_trait]
+impl Endpoint for DocumentEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let target = Target::parse(inv.request.target.as_str())?;
+        let verb = inv.request.verb;
+        // Every check that does not depend on what the pod holds comes first, in this order:
+        // the caller's authority, then whether this server serves the name at all. Neither
+        // opens a store, so neither can tell whether the document exists.
+        let region = target.region();
+        match verb {
+            Verb::Source => target.require(inv.capability, Mode::Read, &region)?,
+            Verb::Sink => target.require(inv.capability, Mode::Write, &region)?,
+            Verb::Delete => {
+                target.require(inv.capability, Mode::Write, &region)?;
+                target.require(inv.capability, Mode::Write, &target.container_region())?;
+            }
+            other => {
+                return Err(Error::Unsupported {
+                    verb: Some(other),
+                    detail: format!("a document answers Source, Sink and Delete, not {other:?}"),
+                })
+            }
+        }
+        let base = self.0.known(&target)?;
+        if target.is_container() {
+            return Err(Error::Unsupported {
+                verb: Some(verb),
+                detail: format!(
+                    "{} is a container, and containers are not served yet (ledger #5429)",
+                    target.name
+                ),
+            });
+        }
+        match verb {
+            Verb::Source => self.source(inv, &target),
+            Verb::Sink => self.sink(inv, &target, &base).await,
+            _ => self.delete(inv, &target),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "solid-document"
+    }
+
+    fn describe(&self) -> Description {
+        let pod = || {
+            ArgSpec::new("pod")
+                .summary("the pod's key")
+                .class(XSD_STRING)
+                .binding()
+        };
+        let path = || {
+            ArgSpec::new("path")
+                .summary("the document's path in the pod, percent-encoding kept")
+                .class(XSD_STRING)
+                .binding()
+        };
+        let if_match = || {
+            ArgSpec::new(ARG_IF_MATCH)
+                .summary("write only while the document's ETag, in either face, is one of these; * while it exists")
+                .class(XSD_STRING)
+                .optional()
+        };
+        let if_none_match = || {
+            ArgSpec::new(ARG_IF_NONE_MATCH)
+                .summary(
+                    "write only while no face's ETag is one of these; * while it does not exist",
+                )
+                .class(XSD_STRING)
+                .optional()
+        };
+        Description::new("solid-document")
+            .title("A Solid pod's RDF documents")
+            .summary(
+                "One named graph per document, one store per pod. Source serves text/turtle (the \
+                 default) or application/ld+json; Sink replaces or creates a document from a \
+                 body in either, at most 16 MiB; Delete removes it. Scopes are \
+                 urn:cap:solid:{mode}:inherited:{container} on the region that governs the \
+                 document; Write includes Append.",
+            )
+            .verb(Verb::Source)
+            .verb(Verb::Sink)
+            .verb(Verb::Delete)
+            .output(TURTLE)
+            .output(JSON_LD)
+            .action(
+                ActionSpec::new(Verb::Source)
+                    .summary("read a document")
+                    .requires("urn:cap:solid:read:*")
+                    .input(pod())
+                    .input(path())
+                    .input(
+                        ArgSpec::new(ARG_AS)
+                            .summary("the face: text/turtle (the default) or application/ld+json")
+                            .class(XSD_STRING)
+                            .one_of([TURTLE, JSON_LD])
+                            .optional(),
+                    )
+                    .output(TURTLE)
+                    .output(JSON_LD)
+                    .fails(FailureClass::Denied)
+                    .fails(FailureClass::Permanent)
+                    .fails(FailureClass::Transient),
+            )
+            .action(
+                ActionSpec::new(Verb::Sink)
+                    .summary("create or replace a document")
+                    // Write on the document always; Append on the container when creating,
+                    // which Write also grants, so the family every caller needs is Write's.
+                    .requires("urn:cap:solid:write:*")
+                    .input(pod())
+                    .input(path())
+                    .input(
+                        ArgSpec::new(ARG_CONTENT)
+                            .summary(
+                                "the document, text/turtle or application/ld+json, at most 16 MiB",
+                            )
+                            .class(XSD_STRING),
+                    )
+                    .input(
+                        ArgSpec::new(ARG_CONTENT_TYPE)
+                            .summary("the body's media type")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(if_match())
+                    .input(if_none_match())
+                    .output("text/plain;charset=utf-8")
+                    .fails(FailureClass::Denied)
+                    .fails(FailureClass::Permanent)
+                    .fails(FailureClass::OverBudget)
+                    .fails(FailureClass::Transient),
+            )
+            .action(
+                ActionSpec::new(Verb::Delete)
+                    .summary("delete a document")
+                    .requires("urn:cap:solid:write:*")
+                    .input(pod())
+                    .input(path())
+                    .input(if_match())
+                    .input(if_none_match())
+                    .output("text/plain;charset=utf-8")
+                    .fails(FailureClass::Denied)
+                    .fails(FailureClass::Permanent)
+                    .fails(FailureClass::Transient),
+            )
+    }
+}

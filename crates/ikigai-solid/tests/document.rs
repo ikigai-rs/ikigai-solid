@@ -1,0 +1,821 @@
+//! The document mount (build item B2, part 1): RDF documents in one store per pod.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
+use ikigai_solid::document::{
+    etag, Documents, Limits, Mode, Region, JSON_LD, MAX_DOCUMENT_BYTES, TURTLE,
+};
+use ikigai_solid::NameMap;
+
+const ALICE_ROOT: &str = "urn:solid:document:pod:alice:path:";
+const BOB_ROOT: &str = "urn:solid:document:pod:bob:path:";
+
+fn map() -> NameMap {
+    NameMap::by_host(&[
+        ("alice", "alice.pods.example", &[][..]),
+        ("bob", "bob.pods.example", &[]),
+    ])
+    .unwrap()
+}
+
+fn mount(root: &Path) -> (Documents, Kernel) {
+    mount_with(root, Limits::default())
+}
+
+fn mount_with(root: &Path, limits: Limits) -> (Documents, Kernel) {
+    let documents = Documents::with_limits(map(), root, limits);
+    let kernel = Kernel::new(Arc::new(documents.space()));
+    (documents, kernel)
+}
+
+fn scopes(modes: &[Mode], root: &str) -> Vec<String> {
+    modes
+        .iter()
+        .flat_map(|mode| {
+            [
+                Region::Inherited(root.to_string()).scope(*mode),
+                Region::Own(root.to_string()).scope(*mode),
+            ]
+        })
+        .collect()
+}
+
+/// Every scope there is on pod `alice`'s root.
+fn alice_all() -> Capability {
+    Capability::scoped(scopes(
+        &[Mode::Read, Mode::Append, Mode::Write, Mode::Control],
+        ALICE_ROOT,
+    ))
+}
+
+fn alice(modes: &[Mode]) -> Capability {
+    Capability::scoped(scopes(modes, ALICE_ROOT))
+}
+
+fn doc(pod: &str, path: &str) -> String {
+    format!("urn:solid:document:pod:{pod}:path:{path}")
+}
+
+fn request(verb: Verb, name: &str) -> Request {
+    Request::new(verb, Iri::parse(name).unwrap())
+}
+
+fn arg(request: Request, name: &str, value: &str) -> Request {
+    request.with_arg(name, ArgRef::Inline(value.as_bytes().to_vec()))
+}
+
+async fn put(
+    kernel: &Kernel,
+    cap: &Capability,
+    name: &str,
+    content_type: &str,
+    body: &str,
+    extra: &[(&str, &str)],
+) -> Result<Representation, Error> {
+    let mut req = arg(request(Verb::Sink, name), "content", body);
+    req = arg(req, "content-type", content_type);
+    for (k, v) in extra {
+        req = arg(req, k, v);
+    }
+    kernel.issue(req, cap).await
+}
+
+async fn get(
+    kernel: &Kernel,
+    cap: &Capability,
+    name: &str,
+    face: Option<&str>,
+) -> Result<Representation, Error> {
+    let mut req = request(Verb::Source, name);
+    if let Some(face) = face {
+        req = arg(req, "as", face);
+    }
+    kernel.issue(req, cap).await
+}
+
+async fn delete(
+    kernel: &Kernel,
+    cap: &Capability,
+    name: &str,
+    extra: &[(&str, &str)],
+) -> Result<Representation, Error> {
+    let mut req = request(Verb::Delete, name);
+    for (k, v) in extra {
+        req = arg(req, k, v);
+    }
+    kernel.issue(req, cap).await
+}
+
+fn text(repr: &Representation) -> String {
+    String::from_utf8(repr.bytes.to_vec()).unwrap()
+}
+
+const CARD: &str = "@prefix foaf: <http://xmlns.com/foaf/0.1/> .\n<#me> foaf:name \"Alice\" .\n";
+
+#[tokio::test]
+async fn turtle_round_trips_and_is_served_in_both_faces() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "profile/card");
+    let answer = put(&kernel, &owner, &name, "text/turtle", CARD, &[])
+        .await
+        .unwrap();
+    assert_eq!(text(&answer), format!("created {name}"));
+
+    // Turtle is the default face, and the relative `<#me>` is read against the address.
+    let turtle = get(&kernel, &owner, &name, None).await.unwrap();
+    assert_eq!(turtle.repr_type.to_string(), TURTLE);
+    let body = text(&turtle);
+    assert!(
+        body.contains("<https://alice.pods.example/profile/card#me>"),
+        "{body}"
+    );
+    assert!(body.contains("\"Alice\""), "{body}");
+
+    let jsonld = get(&kernel, &owner, &name, Some(JSON_LD)).await.unwrap();
+    assert_eq!(jsonld.repr_type.to_string(), JSON_LD);
+    let body = text(&jsonld);
+    assert!(
+        body.contains("\"@id\":\"https://alice.pods.example/profile/card#me\""),
+        "{body}"
+    );
+    assert!(body.contains("\"@value\":\"Alice\""), "{body}");
+
+    // What was served, written back, serves the same bytes.
+    put(&kernel, &owner, &name, TURTLE, &text(&turtle), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&kernel, &owner, &name, None).await.unwrap().bytes,
+        turtle.bytes
+    );
+}
+
+#[tokio::test]
+async fn json_ld_round_trips_and_is_served_in_both_faces() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "notes/one");
+    let body =
+        r##"{"@context":{"name":"http://xmlns.com/foaf/0.1/name"},"@id":"#it","name":"Note"}"##;
+    put(&kernel, &owner, &name, "application/ld+json", body, &[])
+        .await
+        .unwrap();
+
+    let jsonld = get(&kernel, &owner, &name, Some(JSON_LD)).await.unwrap();
+    let served = text(&jsonld);
+    assert!(
+        served.contains("https://alice.pods.example/notes/one#it"),
+        "{served}"
+    );
+    assert!(served.contains("\"@value\":\"Note\""), "{served}");
+    let turtle = text(&get(&kernel, &owner, &name, Some(TURTLE)).await.unwrap());
+    assert!(
+        turtle.contains("<http://xmlns.com/foaf/0.1/name> \"Note\""),
+        "{turtle}"
+    );
+
+    // The served JSON-LD, written back, serves the same bytes.
+    put(&kernel, &owner, &name, JSON_LD, &served, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&get(&kernel, &owner, &name, Some(JSON_LD)).await.unwrap()),
+        served
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "gone");
+    put(&kernel, &owner, &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        text(&delete(&kernel, &owner, &name, &[]).await.unwrap()),
+        format!("deleted {name}")
+    );
+    assert!(matches!(
+        get(&kernel, &owner, &name, None).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        delete(&kernel, &owner, &name, &[]).await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn an_empty_document_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "empty");
+    put(&kernel, &owner, &name, TURTLE, "", &[]).await.unwrap();
+    get(&kernel, &owner, &name, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn other_faces_and_body_types_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "card");
+    put(&kernel, &owner, &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+
+    let refused = put(&kernel, &owner, &name, "text/html", "<p>hi</p>", &[])
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("unsupported: a document is written as text/turtle or application/ld+json, not text/html"), "{refused}");
+
+    // Solid Protocol 0.11.0, section 5.2: "Servers MUST reject PUT, POST and PATCH requests
+    // without the Content-Type header with a status code of 400."
+    let req = arg(request(Verb::Sink, &name), "content", CARD);
+    let refused = kernel.issue(req, &owner).await.unwrap_err();
+    assert!(
+        matches!(refused, Error::InvalidArgument { ref name, .. } if name == "content-type"),
+        "{refused}"
+    );
+
+    let refused = put(&kernel, &owner, &name, TURTLE, "this is not turtle", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unreadable: the body is not valid RDF"),
+        "{refused}"
+    );
+
+    let refused = get(&kernel, &owner, &name, Some("text/html"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::InvalidArgument { .. }),
+        "{refused}"
+    );
+
+    // Nothing above changed the document.
+    assert!(text(&get(&kernel, &owner, &name, None).await.unwrap()).contains("Alice"));
+}
+
+#[tokio::test]
+async fn a_container_is_refused_naming_its_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    for path in ["", "notes/"] {
+        let name = doc("alice", path);
+        let refused = put(&kernel, &owner, &name, TURTLE, CARD, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains(&format!(
+                "unsupported: {name} is a container, and containers are not served yet (ledger #5429)"
+            )),
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pod_the_operator_did_not_configure_is_refused_and_gets_no_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    for pod in ["carol", "..", "a%2Fb"] {
+        let name = doc(pod, "card");
+        let refused = put(&kernel, &owner, &name, TURTLE, CARD, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::NotFound(_)), "{pod}: {refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("names no document this server serves"),
+            "{refused}"
+        );
+    }
+    // A path the name map would never give out is refused the same way.
+    let refused = get(&kernel, &owner, &doc("alice", "a/../b"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::NotFound(_)), "{refused}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert_eq!(documents.open_count(), 0);
+}
+
+#[tokio::test]
+async fn who_may_read_replace_create_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let name = doc("alice", "shared");
+    let fresh = doc("alice", "fresh");
+    let denied = |r: Result<Representation, Error>| matches!(r, Err(Error::Denied(_)));
+
+    // Creating needs Append on the container and Write on the document (WAC 1.0.0: "Creating
+    // a new resource requires acl:Append and/or acl:Write access to the container as well as
+    // acl:Write access to the (new) resource"). Both are governed by the root for now, so
+    // Append alone creates nothing.
+    assert!(denied(
+        put(&kernel, &alice(&[Mode::Append]), &name, TURTLE, CARD, &[]).await
+    ));
+    put(&kernel, &alice(&[Mode::Write]), &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+
+    // Reading needs Read; Write and Append do not include it.
+    assert!(denied(
+        get(
+            &kernel,
+            &alice(&[Mode::Write, Mode::Append, Mode::Control]),
+            &name,
+            None
+        )
+        .await
+    ));
+    get(&kernel, &alice(&[Mode::Read]), &name, None)
+        .await
+        .unwrap();
+
+    // Replacing needs Write; Read, Append and Control do not.
+    let others = alice(&[Mode::Read, Mode::Append, Mode::Control]);
+    assert!(denied(
+        put(&kernel, &others, &name, TURTLE, CARD, &[]).await
+    ));
+    put(&kernel, &alice(&[Mode::Write]), &name, TURTLE, "", &[])
+        .await
+        .unwrap();
+
+    // Deleting needs Write.
+    assert!(denied(delete(&kernel, &others, &name, &[]).await));
+    delete(&kernel, &alice(&[Mode::Write]), &name, &[])
+        .await
+        .unwrap();
+
+    // Write on the document with Append on its container creates: only the inherited
+    // region of the root is consulted, so an `own` grant on the root does nothing here.
+    let own_only = Capability::scoped([Region::Own(ALICE_ROOT.into()).scope(Mode::Write)]);
+    assert!(denied(
+        put(&kernel, &own_only, &fresh, TURTLE, CARD, &[]).await
+    ));
+}
+
+#[tokio::test]
+async fn read_is_checked_before_existence_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    put(
+        &kernel,
+        &Capability::root(),
+        &doc("alice", "here"),
+        TURTLE,
+        CARD,
+        &[],
+    )
+    .await
+    .unwrap();
+    // A caller holding a grant of the family, on another region, is refused by the mount's
+    // own rule; the words are the same for a document that exists and one that does not.
+    let stranger =
+        Capability::scoped([
+            Region::Inherited("urn:solid:document:pod:alice:path:x/".into()).scope(Mode::Read),
+        ]);
+    let here = get(&kernel, &stranger, &doc("alice", "here"), None)
+        .await
+        .unwrap_err();
+    let absent = get(&kernel, &stranger, &doc("alice", "absent"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(here, Error::Denied(_)) && matches!(absent, Error::Denied(_)));
+    assert_eq!(
+        here.to_string().replace("here", "X"),
+        absent.to_string().replace("absent", "X")
+    );
+}
+
+async fn refusals_on_bob(kernel: &Kernel, name: &str) -> Vec<String> {
+    let all = alice_all();
+    let mut words = Vec::new();
+    for result in [
+        get(kernel, &all, name, None).await,
+        get(kernel, &all, name, Some(JSON_LD)).await,
+        put(kernel, &all, name, TURTLE, CARD, &[]).await,
+        put(kernel, &all, name, TURTLE, CARD, &[("if-none-match", "*")]).await,
+        delete(kernel, &all, name, &[]).await,
+    ] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Denied(_)), "{error}");
+        words.push(error.to_string());
+    }
+    words
+}
+
+/// AGENTS.md, "One pod never reaches another": a caller holding every scope of pod `alice` is
+/// refused on pod `bob`, with the same words whether the document exists or not.
+#[tokio::test]
+async fn every_scope_of_alice_reaches_nothing_of_bob() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let name = doc("bob", "diary");
+    let before = refusals_on_bob(&kernel, &name).await;
+    put(&kernel, &Capability::root(), &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    let after = refusals_on_bob(&kernel, &name).await;
+    assert_eq!(before, after);
+    // And the refused writes changed nothing.
+    let served = text(
+        &get(&kernel, &Capability::root(), &name, None)
+            .await
+            .unwrap(),
+    );
+    assert!(served.contains("Alice"));
+    // Bob's root is a different region from Alice's.
+    assert_ne!(BOB_ROOT, ALICE_ROOT);
+}
+
+#[tokio::test]
+async fn a_body_over_16_mib_is_refused_before_it_is_parsed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "big");
+    // Not RDF at all: a parse would refuse it as unreadable, so "too large" shows the size
+    // was checked first.
+    let body = "x".repeat(MAX_DOCUMENT_BYTES + 1);
+    for content_type in [TURTLE, JSON_LD] {
+        let refused = put(&kernel, &owner, &name, content_type, &body, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("over budget: a document may hold at most 16777216 bytes"),
+            "{refused}"
+        );
+    }
+    assert!(matches!(
+        get(&kernel, &owner, &name, None).await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn json_ld_nesting_is_bounded_before_the_parse() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "deep");
+    let nested = |n: usize| {
+        format!(
+            "{{\"@id\":\"#a\",{}\"@id\":\"#b\"{}}}",
+            "\"http://example.org/p\":{".repeat(n - 1),
+            "}".repeat(n - 1)
+        )
+    };
+    put(
+        &kernel,
+        &owner,
+        &name,
+        JSON_LD,
+        &nested(ikigai_jsonld::MAX_JSON_NESTING),
+        &[],
+    )
+    .await
+    .unwrap();
+    let refused = put(
+        &kernel,
+        &owner,
+        &name,
+        JSON_LD,
+        &nested(ikigai_jsonld::MAX_JSON_NESTING + 1),
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("deeper than 64 (MAX_JSON_NESTING)"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_json_ld_context_is_never_fetched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = format!(
+        r##"{{"@context":"http://127.0.0.1:{port}/context.jsonld","@id":"#it","name":"x"}}"##
+    );
+    let refused = put(
+        &kernel,
+        &Capability::root(),
+        &doc("alice", "remote"),
+        JSON_LD,
+        &body,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("unreadable: the body is not valid RDF"),
+        "{refused}"
+    );
+    assert!(listener.accept().is_err(), "the context was fetched");
+}
+
+#[tokio::test]
+async fn etag_is_per_face_and_conditions_are_checked_in_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "cond");
+
+    // If-None-Match: * creates only.
+    put(
+        &kernel,
+        &owner,
+        &name,
+        TURTLE,
+        CARD,
+        &[("if-none-match", "*")],
+    )
+    .await
+    .unwrap();
+    let again = put(
+        &kernel,
+        &owner,
+        &name,
+        TURTLE,
+        "",
+        &[("if-none-match", "*")],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(again, Error::Conflict(_)), "{again}");
+    assert!(again.to_string().contains("nothing was written"), "{again}");
+
+    let turtle = get(&kernel, &owner, &name, None).await.unwrap();
+    let jsonld = get(&kernel, &owner, &name, Some(JSON_LD)).await.unwrap();
+    let (t, j) = (etag(TURTLE, &turtle.bytes), etag(JSON_LD, &jsonld.bytes));
+    assert_ne!(t, j);
+    assert!(t.starts_with('"') && t.ends_with('"'));
+
+    // A stale or weak tag fails and changes nothing; either face's current tag matches.
+    for stale in ["\"0000\"", &format!("W/{t}")] {
+        let refused = put(&kernel, &owner, &name, TURTLE, "", &[("if-match", stale)])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::Conflict(_)), "{refused}");
+    }
+    assert_eq!(
+        get(&kernel, &owner, &name, None).await.unwrap().bytes,
+        turtle.bytes
+    );
+    put(&kernel, &owner, &name, TURTLE, CARD, &[("if-match", &j)])
+        .await
+        .unwrap();
+    put(
+        &kernel,
+        &owner,
+        &name,
+        TURTLE,
+        "",
+        &[("if-match", &format!("\"x\", {t}"))],
+    )
+    .await
+    .unwrap();
+
+    // If-Match: * needs the document; a failed condition on Delete deletes nothing.
+    let refused = put(
+        &kernel,
+        &owner,
+        &doc("alice", "none"),
+        TURTLE,
+        CARD,
+        &[("if-match", "*")],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(refused, Error::Conflict(_)), "{refused}");
+    let refused = delete(&kernel, &owner, &name, &[("if-match", &t)])
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Conflict(_)), "{refused}");
+    let current = etag(
+        TURTLE,
+        &get(&kernel, &owner, &name, None).await.unwrap().bytes,
+    );
+    delete(&kernel, &owner, &name, &[("if-match", &current)])
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_writers_with_the_same_condition_cannot_both_win() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let kernel = Arc::new(kernel);
+    let owner = Capability::root();
+    let name = doc("alice", "race");
+    put(&kernel, &owner, &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    let tag = etag(
+        TURTLE,
+        &get(&kernel, &owner, &name, None).await.unwrap().bytes,
+    );
+
+    for round in 0..8 {
+        // The same If-Match, then the same If-None-Match: * on a fresh name.
+        let fresh = doc("alice", &format!("race-{round}"));
+        for (target, condition) in [
+            (name.clone(), ("if-match", tag.clone())),
+            (fresh, ("if-none-match", "*".to_string())),
+        ] {
+            let writers: Vec<_> = (0..2)
+                .map(|i| {
+                    let (kernel, owner, target, condition) = (
+                        Arc::clone(&kernel),
+                        owner.clone(),
+                        target.clone(),
+                        condition.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let body = format!("<#w> <http://example.org/by> \"{round}-{i}\" .");
+                        put(
+                            &kernel,
+                            &owner,
+                            &target,
+                            TURTLE,
+                            &body,
+                            &[(condition.0, &condition.1)],
+                        )
+                        .await
+                    })
+                })
+                .collect();
+            let mut won = 0;
+            for writer in writers {
+                match writer.await.unwrap() {
+                    Ok(_) => won += 1,
+                    Err(Error::Conflict(_)) => {}
+                    Err(other) => panic!("{other}"),
+                }
+            }
+            // On the first round the If-Match one wins once; after that the tag is stale.
+            let expected = if condition.0 == "if-match" && round > 0 {
+                0
+            } else {
+                1
+            };
+            assert_eq!(won, expected, "round {round}, {}", condition.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn last_modified_follows_writes_and_not_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "dated");
+    assert_eq!(documents.last_modified(&owner, &name).unwrap(), None);
+    put(&kernel, &owner, &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    let first = documents.last_modified(&owner, &name).unwrap().unwrap();
+    get(&kernel, &owner, &name, None).await.unwrap();
+    get(&kernel, &owner, &name, Some(JSON_LD)).await.unwrap();
+    assert_eq!(documents.last_modified(&owner, &name).unwrap(), Some(first));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    put(&kernel, &owner, &name, TURTLE, "", &[]).await.unwrap();
+    let second = documents.last_modified(&owner, &name).unwrap().unwrap();
+    assert!(second > first);
+    // It is a read: refused without Read, with the same words as a refused Source.
+    let refused = documents
+        .last_modified(&alice(&[Mode::Write]), &name)
+        .unwrap_err();
+    assert!(matches!(refused, Error::Denied(_)), "{refused}");
+    delete(&kernel, &owner, &name, &[]).await.unwrap();
+    assert_eq!(documents.last_modified(&owner, &name).unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_store_closed_when_idle_opens_again_with_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        max_open: 4,
+        idle: Duration::ZERO,
+    };
+    let (documents, kernel) = mount_with(dir.path(), limits);
+    let owner = Capability::root();
+    let name = doc("alice", "kept");
+    put(&kernel, &owner, &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    assert_eq!(documents.open_count(), 1);
+    assert_eq!(documents.close_idle(), 1);
+    assert_eq!(documents.open_count(), 0);
+    let served = text(&get(&kernel, &owner, &name, None).await.unwrap());
+    assert!(served.contains("Alice"), "{served}");
+    assert!(dir.path().join("alice").is_dir());
+}
+
+#[tokio::test]
+async fn a_store_stays_open_while_it_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    for i in 0..5 {
+        put(
+            &kernel,
+            &owner,
+            &doc("alice", &format!("n{i}")),
+            TURTLE,
+            CARD,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(documents.close_idle(), 0);
+    assert_eq!(documents.open_count(), 1);
+}
+
+#[tokio::test]
+async fn at_most_max_open_pod_stores_are_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        max_open: 1,
+        idle: Duration::from_secs(3600),
+    };
+    let (documents, kernel) = mount_with(dir.path(), limits);
+    let owner = Capability::root();
+    for round in 0..3 {
+        for pod in ["alice", "bob"] {
+            let name = doc(pod, "card");
+            if round == 0 {
+                put(&kernel, &owner, &name, TURTLE, CARD, &[])
+                    .await
+                    .unwrap();
+            }
+            assert!(text(&get(&kernel, &owner, &name, None).await.unwrap()).contains("Alice"));
+            assert_eq!(documents.open_count(), 1);
+        }
+    }
+}
+
+#[test]
+fn the_space_passes_ikigai_conformance() {
+    use ikigai_conformance::{Fixture, Suite};
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, kernel) = mount(dir.path());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime
+        .block_on(put(
+            &kernel,
+            &Capability::root(),
+            &doc("alice", "card"),
+            TURTLE,
+            CARD,
+            &[],
+        ))
+        .unwrap();
+    let at = |verb: Verb, path: &str| {
+        Fixture::new("solid-document", verb)
+            .binding("pod", "alice")
+            .binding("path", path)
+    };
+    let report = Suite::new()
+        .fixture(at(Verb::Source, "card"))
+        .fixture(
+            at(Verb::Sink, "written")
+                .arg("content", CARD)
+                .arg("content-type", TURTLE),
+        )
+        .fixture(at(Verb::Delete, "card"))
+        .body_space(documents.space())
+        .live("solid-document")
+        .run_blocking(&kernel);
+    println!("{report}");
+    report.assert_clean();
+}

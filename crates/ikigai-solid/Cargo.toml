@@ -12,6 +12,17 @@ categories = ["web-programming"]
 publish = false
 
 [dependencies]
+# The kernel's space, endpoint and capability types the document mount is built on.
+ikigai-core = "0.5.19"
+# One store per pod, owned by the mount as a library value (the note's decision 13 and 19).
+# 0.7.3 is the version the note measured; `persistent` is the RocksDB backing.
+ikigai-store = { version = "0.7.3", features = ["persistent"] }
+# Turtle: the nesting bound and the serializer. JSON-LD: its nesting bound and its writer.
+ikigai-rdf = { version = "0.7.1", default-features = false }
+ikigai-jsonld = { version = "0.6.3", default-features = false }
+# The parsers ikigai-rdf and ikigai-store already use (oxttl through oxrdfio, oxjsonld).
+oxrdf = "0.3"
+oxrdfio = "0.2"
 oxiri = "0.2.11"
 percent-encoding = "2.1"
 # The fetcher's resolver and transport seams. 0.1.92 is the version in ikigai-cli's graph.
@@ -31,3 +42,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio = { version = "1.53", features = ["macros", "rt", "rt-multi-thread", "test-util", "io-util", "net"] }
+# Each test's pod stores live in a directory of their own, removed when the test ends.
+tempfile = "3"
+# What "done" means for an ikigai module, run on the document space. 0.16.0 is on core 0.5.
+ikigai-conformance = "0.16.0"
