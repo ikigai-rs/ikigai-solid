@@ -1652,3 +1652,145 @@ async fn every_address_is_checked_and_at_most_4_are_tried() {
     ));
     assert!(r.transport.calls().is_empty());
 }
+
+// ---- Third round: the cache bounded by bytes, failures dropped before keys ----
+
+#[tokio::test(start_paused = true)]
+async fn four_thousand_failed_profiles_do_not_switch_the_limits_off() {
+    let mut resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    for i in 0..4096 {
+        resolver = resolver.with(&format!("p{i}.example"), &[&[PUBLIC]]);
+    }
+    // No answer for any profile: each fails and the failure is kept.
+    let transport = StubTransport::default().ok("https://idp.example/jwks", "keys", None);
+    let r = rig(resolver, transport);
+    for i in 0..4096 {
+        let card = url(&format!("https://p{i}.example/card"));
+        r.fetcher
+            .fetch(&card, Kind::Profile, Start::Verified)
+            .await
+            .unwrap_err();
+    }
+    let jwks = url("https://idp.example/jwks");
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    r.fetcher.refresh(&jwks, Start::Verified).await.unwrap();
+    assert_eq!(r.transport.calls().len(), 4096 + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_cache_is_bounded_by_bytes_and_drops_profiles_before_keys() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let body = "x".repeat(1000);
+    let mut transport = StubTransport::default().ok("https://pub.example/jwks", &body, DAY);
+    for i in 0..20 {
+        transport = transport.ok(&format!("https://pub.example/{i}"), &body, DAY);
+    }
+    let limits = Limits {
+        max_cache_bytes: 10_000,
+        ..Limits::default()
+    };
+    let r = rig_full(resolver, transport, Vec::new(), limits);
+    let jwks = url("https://pub.example/jwks");
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    for i in 0..20 {
+        let card = url(&format!("https://pub.example/{i}"));
+        r.fetcher
+            .fetch(&card, Kind::Profile, Start::Verified)
+            .await
+            .unwrap();
+    }
+    let count = |u: &str| r.transport.calls().iter().filter(|(c, _)| c == u).count();
+    // Twenty-one kilobytes do not fit in ten: the key set stays and early profiles went.
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(count("https://pub.example/jwks"), 1);
+    r.fetcher
+        .fetch(
+            &url("https://pub.example/0"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
+    assert_eq!(count("https://pub.example/0"), 2);
+    r.fetcher
+        .fetch(
+            &url("https://pub.example/19"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
+    assert_eq!(count("https://pub.example/19"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_record_of_key_set_refreshes_drops_its_oldest() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let mut transport = StubTransport::default();
+    for i in 0..3 {
+        transport = transport.ok(&format!("https://idp.example/jwks{i}"), "keys", None);
+    }
+    // A cache that keeps no key set, and room to record two refreshes.
+    let limits = Limits {
+        issuer_floor: Duration::ZERO,
+        max_entries: 2,
+        ..Limits::default()
+    };
+    let r = rig_full(resolver, transport, Vec::new(), limits);
+    for i in 0..3 {
+        r.fetcher
+            .refresh(
+                &url(&format!("https://idp.example/jwks{i}")),
+                Start::Verified,
+            )
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    let newest = url("https://idp.example/jwks2");
+    assert_eq!(
+        r.fetcher.refresh(&newest, Start::Verified).await,
+        Err(FetchError::RefreshedRecently(newest.clone()))
+    );
+    assert_eq!(r.transport.calls().len(), 3);
+}
+
+#[tokio::test]
+async fn a_redirect_location_over_2048_bytes_is_refused() {
+    let base = "https://pub.example/";
+    let fits = format!("{base}{}", "a".repeat(2048 - base.len()));
+    let over = format!("{base}{}", "b".repeat(2049 - base.len()));
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let transport = StubTransport::default()
+        .redirect("https://pub.example/fits", &fits)
+        .redirect("https://pub.example/over", &over)
+        .ok(&fits, "profile", DAY)
+        .ok(&over, "profile", DAY);
+    let r = rig(resolver, transport);
+    r.fetcher
+        .fetch(
+            &url("https://pub.example/fits"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
+    let from = url("https://pub.example/over");
+    assert_eq!(
+        r.fetcher.fetch(&from, Kind::Profile, Start::Verified).await,
+        Err(FetchError::BadRedirect(from.clone()))
+    );
+}

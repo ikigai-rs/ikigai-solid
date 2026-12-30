@@ -61,7 +61,9 @@ pub struct Limits {
     pub issuer_floor: Duration,
     /// The longest a request waits for a fetch another request started: 10 seconds.
     pub max_wait: Duration,
-    /// The most answers and failures kept at once. A full cache keeps nothing new.
+    /// The most answers and failures kept at once, and the most key-set fetch times and failed
+    /// issuers recorded: 4,096. A full cache drops profiles and failures before discovery
+    /// documents and key sets; a full record drops its oldest entry.
     pub max_entries: usize,
     /// The most fetches at once, host-wide, after a token has verified: 32.
     pub verified_at_once: usize,
@@ -69,6 +71,10 @@ pub struct Limits {
     pub per_host_at_once: usize,
     /// The most of a name's checked addresses tried, in order, for one fetch: 4.
     pub max_addresses: usize,
+    /// The most bytes of answers and failures kept at once: 64 MiB.
+    pub max_cache_bytes: usize,
+    /// The longest `Location` a redirect may give, in bytes: 2,048.
+    pub max_location: usize,
 }
 
 impl Default for Limits {
@@ -88,6 +94,8 @@ impl Default for Limits {
             verified_at_once: 32,
             per_host_at_once: 4,
             max_addresses: 4,
+            max_cache_bytes: 64 * 1024 * 1024,
+            max_location: 2048,
         }
     }
 }
@@ -328,6 +336,28 @@ impl std::error::Error for FetchError {}
 struct Entry {
     result: Result<Fetched, FetchError>,
     until: Instant,
+    /// What it counts against [`Limits::max_cache_bytes`].
+    bytes: usize,
+    /// When it was kept, in order: among entries that lapse together, the oldest goes first.
+    kept: u64,
+}
+
+impl Entry {
+    /// Profiles and failures go first when the cache is full, discovery and key sets last.
+    fn keep_last(&self, kind: Kind) -> bool {
+        self.result.is_ok() && kind != Kind::Profile
+    }
+}
+
+/// What one kept answer or failure counts: its body, its addresses, and a fixed share for the
+/// rest of the entry.
+fn entry_bytes(key: &Key, result: &Outcome) -> usize {
+    const OVERHEAD: usize = 128;
+    let answer = match result {
+        Ok(fetched) => fetched.body.len() + fetched.url.as_str().len(),
+        Err(_) => key.1.len(),
+    };
+    OVERHEAD + key.1.len() + answer
 }
 
 type Key = (Kind, String);
@@ -336,6 +366,10 @@ type Outcome = Result<Fetched, FetchError>;
 #[derive(Default)]
 struct State {
     cache: HashMap<Key, Entry>,
+    /// The bytes the cache counts, the sum of its entries'.
+    cache_bytes: usize,
+    /// The number of the last entry kept.
+    kept: u64,
     failed_issuers: HashMap<String, Instant>,
     /// The fetch running for each address: everyone asking for it waits for its one result.
     flights: HashMap<Key, Flight>,
@@ -351,7 +385,72 @@ struct State {
 
 impl State {
     fn expire(&mut self, now: Instant) {
-        self.cache.retain(|_, e| e.until > now);
+        let mut freed = 0;
+        self.cache.retain(|_, e| {
+            let keep = e.until > now;
+            if !keep {
+                freed += e.bytes;
+            }
+            keep
+        });
+        self.cache_bytes -= freed;
+    }
+
+    fn forget(&mut self, key: &Key) {
+        if let Some(e) = self.cache.remove(key) {
+            self.cache_bytes -= e.bytes;
+        }
+    }
+
+    /// Makes room for one more entry of `bytes`, of the rank `keep_last`: expired entries go
+    /// first, then profiles and failures, soonest to expire first, and discovery documents and
+    /// key sets only to make room for one of their own. `false` when there is no room.
+    fn make_room(&mut self, bytes: usize, keep_last: bool, limits: &Limits, now: Instant) -> bool {
+        if bytes > limits.max_cache_bytes || limits.max_entries == 0 {
+            return false;
+        }
+        let full = |s: &Self| {
+            s.cache.len() >= limits.max_entries || s.cache_bytes + bytes > limits.max_cache_bytes
+        };
+        if full(self) {
+            self.expire(now);
+        }
+        while full(self) {
+            let victim = self
+                .cache
+                .iter()
+                .filter(|(k, e)| keep_last || !e.keep_last(k.0))
+                .min_by_key(|(k, e)| (e.keep_last(k.0), e.until, e.kept))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(key) => self.forget(&key),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Records `key` in `map` at `at`; when the map is full, its entry with the earliest time
+    /// goes, after any that have passed `stale`.
+    fn record(
+        map: &mut HashMap<String, Instant>,
+        key: &str,
+        at: Instant,
+        stale: Instant,
+        max: usize,
+    ) {
+        if max == 0 {
+            return;
+        }
+        if map.len() >= max && !map.contains_key(key) {
+            map.retain(|_, t| *t > stale);
+            if map.len() >= max {
+                if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
+                    map.remove(&oldest);
+                }
+            }
+        }
+        map.insert(key.to_owned(), at);
     }
 }
 
@@ -618,15 +717,15 @@ impl Inner {
         if kind == Kind::KeySet {
             let mut state = self.lock();
             let now = Instant::now();
-            if state.key_sets_fetched.len() >= limits.max_entries {
-                let interval = limits.refresh_interval;
-                state.key_sets_fetched.retain(|_, at| *at + interval > now);
-            }
-            if state.key_sets_fetched.len() < limits.max_entries
-                || state.key_sets_fetched.contains_key(url.as_str())
-            {
-                state.key_sets_fetched.insert(url.to_string(), now);
-            }
+            // A full record drops its oldest entry: it never stops recording.
+            let stale = now.checked_sub(limits.refresh_interval).unwrap_or(now);
+            State::record(
+                &mut state.key_sets_fetched,
+                url.as_str(),
+                now,
+                stale,
+                limits.max_entries,
+            );
         }
         let deadline = Instant::now() + limits.timeout;
         let (result, expires_in) = match tokio::time::timeout(
@@ -669,14 +768,14 @@ impl Inner {
         };
         let mut state = self.lock();
         if let (Err(_), Some(issuer)) = (result, issuer) {
-            if state.failed_issuers.len() >= limits.max_entries {
-                state.failed_issuers.retain(|_, until| *until > now);
-            }
-            if state.failed_issuers.len() < limits.max_entries {
-                state
-                    .failed_issuers
-                    .insert(issuer.to_string(), now + limits.failure_lifetime);
-            }
+            // Kept until when it lapses; a full record drops the one that lapses first.
+            State::record(
+                &mut state.failed_issuers,
+                issuer.as_str(),
+                now + limits.failure_lifetime,
+                now,
+                limits.max_entries,
+            );
         }
         let key = (kind, url.to_string());
         if result.is_err()
@@ -687,23 +786,21 @@ impl Inner {
         {
             return;
         }
+        state.forget(&key);
         if lifetime.is_zero() {
-            state.cache.remove(&key);
             return;
         }
-        if state.cache.len() >= limits.max_entries && !state.cache.contains_key(&key) {
-            state.cache.retain(|_, e| e.until > now);
-            if state.cache.len() >= limits.max_entries {
-                return;
-            }
+        state.kept += 1;
+        let entry = Entry {
+            kept: state.kept,
+            bytes: entry_bytes(&key, result),
+            result: result.clone(),
+            until: now + lifetime,
+        };
+        if state.make_room(entry.bytes, entry.keep_last(kind), limits, now) {
+            state.cache_bytes += entry.bytes;
+            state.cache.insert(key, entry);
         }
-        state.cache.insert(
-            key,
-            Entry {
-                result: result.clone(),
-                until: now + lifetime,
-            },
-        );
     }
 
     /// Follows `url` and its redirects, checking each name's addresses before connecting.
@@ -769,6 +866,7 @@ impl Inner {
                     let location = answer
                         .location
                         .as_deref()
+                        .filter(|l| l.len() <= self.limits.max_location)
                         .ok_or_else(|| FetchError::BadRedirect(current.clone()))?;
                     let next = current
                         .join(location)
