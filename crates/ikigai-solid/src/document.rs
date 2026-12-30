@@ -435,10 +435,13 @@ fn media_base(media: &str) -> &str {
     media.split(';').next().unwrap_or(media).trim()
 }
 
-/// Serialize one document's triples in `face`. The same triples give the same bytes: they are
-/// put in a canonical order with canonical blank-node labels first.
+/// Serialize one document's triples in `face`. The same stored triples give the same bytes:
+/// they are sorted first. The blank-node labels are the stored ones, which do not change
+/// between writes, so they are kept as they are (`|_| true`): relabeling tied nodes one at a
+/// time costs quadratic time in their number, on every read. Sending the same body again
+/// stores new labels, and so gives a new `ETag`.
 fn serialize(triples: Vec<Triple>, face: &str) -> Result<Vec<u8>> {
-    let triples = ikigai_rdf::canonical_triples(triples, |_| false);
+    let triples = ikigai_rdf::canonical_triples(triples, |_| true);
     if face == JSON_LD {
         let dataset: oxrdf::Dataset = triples
             .into_iter()

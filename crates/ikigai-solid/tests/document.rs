@@ -1070,3 +1070,31 @@ async fn document_sentences_are_plain_words() {
          16777217; nothing was written"
     );
 }
+
+#[tokio::test]
+async fn many_blank_nodes_are_read_and_replaced_in_linear_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "blanks");
+    let mut body = String::from("<#s> <urn:p> ");
+    body.push_str(&vec!["[]"; 20_000].join(", "));
+    body.push_str(" .\n");
+    let started = std::time::Instant::now();
+    put(&kernel, &owner, &name, TURTLE, &body, &[])
+        .await
+        .unwrap();
+    let turtle = get(&kernel, &owner, &name, None).await.unwrap();
+    let again = get(&kernel, &owner, &name, None).await.unwrap();
+    // Stored labels do not change, so two reads give the same bytes and the same ETag.
+    assert_eq!(etag(TURTLE, &turtle.bytes), etag(TURTLE, &again.bytes));
+    let json = get(&kernel, &owner, &name, Some(JSON_LD)).await.unwrap();
+    let json_again = get(&kernel, &owner, &name, Some(JSON_LD)).await.unwrap();
+    assert_eq!(etag(JSON_LD, &json.bytes), etag(JSON_LD, &json_again.bytes));
+    let tag = etag(TURTLE, &turtle.bytes);
+    put(&kernel, &owner, &name, TURTLE, &body, &[("if-match", &tag)])
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
+}

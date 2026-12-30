@@ -65,7 +65,9 @@ pods a `NameMap` holds. Mount `Documents::space()` in a kernel.
   document. Deleting needs `write`.
 - **Conditions.** `if-match` and `if-none-match` are checked inside the one store update that
   writes, so two writers with the same condition cannot both win. The tags are the ones ikigai-web
-  0.8.2 sends as `ETag`, one per face (`document::etag`).
+  0.8.2 sends as `ETag`, one per face (`document::etag`). A document's blank nodes keep the
+  labels they were stored with, so reading it twice gives the same `ETag`. Sending a body with
+  `[]` again stores new labels, and so gives a new `ETag`, even when nothing else changed.
 - **Last write.** `Documents::last_modified` gives the time of a document's last write, for a
   door's `Last-Modified`. Reading a document does not change it.
 
