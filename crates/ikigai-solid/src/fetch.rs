@@ -235,6 +235,10 @@ pub enum FetchError {
     IssuerFailedRecently(Url),
     /// Every slot for unauthenticated fetches is in use.
     Busy,
+    /// After a token verified, no place among the fetches already running came free within
+    /// [`Limits::timeout`], so this address was never asked. It is not the address's failure
+    /// and is not kept: the next request for it is fetched.
+    NoPlace(Url),
     /// The answer's status was not a success.
     Status(Url, u16),
     /// The answer was larger than [`Limits::max_bytes`].
@@ -320,6 +324,11 @@ impl fmt::Display for Detail<'_> {
             }
             FetchError::Busy => f.write_str(
                 "Fetch refused: too many sign-ins are being checked at once; try again shortly.",
+            ),
+            FetchError::NoPlace(u) => write!(
+                f,
+                "Fetch refused: too many fetches were already running to start {u} within {} seconds; it was not asked, and the next request for it is tried again.",
+                limits.timeout.as_secs()
             ),
             FetchError::Status(u, s) => write!(f, "Fetch failed: {u} answered with status {s}."),
             FetchError::TooLarge(u) => write!(
@@ -501,10 +510,7 @@ struct Places<'a> {
 impl Drop for Places<'_> {
     fn drop(&mut self) {
         drop(self.host.take());
-        self.inner
-            .lock()
-            .host_places
-            .retain(|_, s| Arc::strong_count(s) > 1);
+        self.inner.forget_idle_hosts();
     }
 }
 
@@ -742,9 +748,11 @@ impl Inner {
                     .map_err(|_| FetchError::Busy)?,
             );
         }
+        let mut last_fetched = None;
         if kind == Kind::KeySet {
             let mut state = self.lock();
             let now = Instant::now();
+            last_fetched = state.key_sets_fetched.get(url.as_str()).copied();
             // A full record drops its oldest entry: it never stops recording.
             let stale = now.checked_sub(limits.refresh_interval).unwrap_or(now);
             State::record(
@@ -756,17 +764,38 @@ impl Inner {
             );
         }
         let deadline = Instant::now() + limits.timeout;
-        let (result, expires_in) = match tokio::time::timeout(
-            limits.timeout,
-            self.follow(url, issuer.is_none(), deadline),
+        // The hop waiting for a place, while it waits: time running out then is not a timeout.
+        let waiting = Mutex::new(None);
+        let (result, expires_in) = match tokio::time::timeout_at(
+            deadline,
+            self.follow(url, issuer.is_none(), deadline, &waiting),
         )
         .await
         {
             Ok(Ok((fetched, expires_in))) => (Ok(fetched), expires_in),
             Ok(Err(e)) => (Err(e), None),
-            Err(_) => (Err(FetchError::TimedOut(url.clone())), None),
+            Err(_) => match waiting.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                Some(hop) => {
+                    // The places' future was dropped while it waited.
+                    self.forget_idle_hosts();
+                    (Err(FetchError::NoPlace(hop)), None)
+                }
+                None => (Err(FetchError::TimedOut(url.clone())), None),
+            },
         };
-        self.remember(url, kind, issuer, &result, expires_in);
+        if let Err(FetchError::NoPlace(_)) = result {
+            // The address was never asked: nothing is kept, and a key set's refresh interval
+            // runs from its last real fetch.
+            if kind == Kind::KeySet {
+                let mut state = self.lock();
+                match last_fetched {
+                    Some(at) => state.key_sets_fetched.insert(url.to_string(), at),
+                    None => state.key_sets_fetched.remove(url.as_str()),
+                };
+            }
+        } else {
+            self.remember(url, kind, issuer, &result, expires_in);
+        }
         drop(_issuer_guard);
         self.lock()
             .issuer_locks
@@ -841,13 +870,22 @@ impl Inner {
         url: &Url,
         verified: bool,
         deadline: Instant,
+        waiting: &Mutex<Option<Url>>,
     ) -> Result<(Fetched, Option<Duration>), FetchError> {
         let mut current = url.clone();
         let mut redirects = 0;
         loop {
             let addresses = self.checked_addresses(&current).await?;
             let places = if verified {
-                Some(self.places(&current).await)
+                // Waiting for a place is not the remote host's fault: running out of time here
+                // is its own result, which is not kept.
+                *waiting.lock().unwrap_or_else(|p| p.into_inner()) = Some(current.clone());
+                let places = self.places(&current).await;
+                if Instant::now() >= deadline {
+                    return Err(FetchError::NoPlace(current));
+                }
+                *waiting.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                Some(places)
             } else {
                 None
             };
@@ -973,6 +1011,13 @@ impl Inner {
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect())
+    }
+
+    /// Forgets every remote host no fetch holds or waits for a place at.
+    fn forget_idle_hosts(&self) {
+        self.lock()
+            .host_places
+            .retain(|_, s| Arc::strong_count(s) > 1);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {

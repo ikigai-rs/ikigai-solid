@@ -36,6 +36,11 @@ fn url(s: &str) -> Url {
 struct StubResolver {
     answers: Mutex<HashMap<String, Vec<Vec<IpAddr>>>>,
     lookups: Mutex<Vec<String>>,
+    /// When set, every lookup takes this long.
+    delay: Option<Duration>,
+    /// Lookups running now, and the most that ran at once.
+    running: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
 }
 
 impl StubResolver {
@@ -56,6 +61,12 @@ impl StubResolver {
 impl Resolver for StubResolver {
     async fn lookup(&self, host: &str, _port: u16) -> Result<Vec<IpAddr>, ()> {
         self.lookups.lock().unwrap().push(host.to_owned());
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let _running = Running(self.running.clone());
+        if let Some(delay) = self.delay {
+            tokio::time::sleep(delay).await;
+        }
         let mut answers = self.answers.lock().unwrap();
         let list = answers.get_mut(host).ok_or(())?;
         if list.len() > 1 {
@@ -927,6 +938,7 @@ fn refusal_sentences_are_plain_words() {
         (FetchError::IssuerNotAdmitted(url("https://idp.example/")), "Fetch refused: the issuer https://idp.example/ is not one this host trusts."),
         (FetchError::IssuerFailedRecently(url("https://idp.example/")), "Fetch refused: the issuer https://idp.example/ failed in the last 60 seconds; try again later."),
         (FetchError::Busy, "Fetch refused: too many sign-ins are being checked at once; try again shortly."),
+        (FetchError::NoPlace(u.clone()), "Fetch refused: too many fetches were already running to start https://idp.example/card within 5 seconds; it was not asked, and the next request for it is tried again."),
         (FetchError::Status(u.clone(), 500), "Fetch failed: https://idp.example/card answered with status 500."),
         (FetchError::TooLarge(u.clone()), "Fetch failed: https://idp.example/card answered with more than 256 KiB."),
         (FetchError::TimedOut(u.clone()), "Fetch failed: https://idp.example/card took longer than 5 seconds."),
@@ -2090,4 +2102,288 @@ async fn a_caller_that_goes_away_still_leaves_its_failure_recorded() {
         Err(FetchError::IssuerFailedRecently(idp.clone()))
     );
     assert_eq!(r.transport.calls().len(), 1);
+}
+
+// ---- Fourth round: a busy fetcher refuses nobody for a minute ----
+
+#[tokio::test(start_paused = true)]
+async fn a_fetch_that_found_no_place_is_not_kept_and_does_not_blame_the_host() {
+    // Two hundred people at one provider that answers in 300 ms: four at a time, sixteen rounds
+    // finish within the 5 seconds, the seventeenth is cut off while the provider is asked, and
+    // the rest never got a place.
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let mut transport = StubTransport {
+        delay: Some(Duration::from_millis(300)),
+        ..Default::default()
+    };
+    for i in 0..200 {
+        transport = transport.ok(&format!("https://pub.example/{i}"), "profile", DAY);
+    }
+    let r = Arc::new(rig(resolver, transport));
+    let mut callers = Vec::new();
+    for i in 0..200 {
+        let r = r.clone();
+        callers.push(tokio::spawn(async move {
+            let card = url(&format!("https://pub.example/{i}"));
+            r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await
+        }));
+    }
+    let results = futures_join(callers).await;
+    let ok = results.iter().filter(|r| r.is_ok()).count();
+    let timed_out = results
+        .iter()
+        .filter(|r| matches!(r, Err(FetchError::TimedOut(_))))
+        .count();
+    let no_place: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, Err(FetchError::NoPlace(_))))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!((ok, timed_out, no_place.len()), (64, 4, 132));
+    assert_eq!(r.transport.calls().len(), 68);
+    // The operator's sentence says the fetcher was busy, not that the provider was slow.
+    let limits = Limits::default();
+    let refused = results[no_place[0]].clone().unwrap_err();
+    let detail = refused.detail(&limits).to_string();
+    assert!(!detail.contains("took longer"), "{detail}");
+    assert_eq!(refused.to_string(), PUBLIC_SENTENCE);
+    // Five seconds later, the provider idle, the same person asks again and is answered.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let again = url(&format!("https://pub.example/{}", no_place[0]));
+    let got = r
+        .fetcher
+        .fetch(&again, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(&*got.body, b"profile");
+    assert_eq!(r.transport.calls().len(), 69);
+}
+
+#[tokio::test(start_paused = true)]
+async fn callers_who_leave_leave_at_most_32_lookups_running() {
+    let mut resolver = StubResolver {
+        delay: Some(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let mut transport = StubTransport::default();
+    for i in 0..1000 {
+        resolver = resolver.with(&format!("h{i}.example"), &[&[PUBLIC]]);
+        transport = transport.ok(&format!("https://h{i}.example/card"), "profile", DAY);
+    }
+    let r = Arc::new(rig(resolver, transport));
+    let mut callers = Vec::new();
+    for i in 0..1000 {
+        let r = r.clone();
+        callers.push(tokio::spawn(async move {
+            let card = url(&format!("https://h{i}.example/card"));
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1),
+                r.fetcher.fetch(&card, Kind::Profile, Start::Verified),
+            )
+            .await;
+        }));
+    }
+    for caller in callers {
+        caller.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    // A place is taken before the name is looked up: 32 lookups at once, one second each.
+    assert_eq!(r.resolver.peak.load(Ordering::SeqCst), 32);
+    assert_eq!(r.resolver.running.load(Ordering::SeqCst), 0);
+    assert_eq!(r.resolver.lookups().len(), 32 * 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redirect_is_still_checked_after_the_place_is_taken() {
+    let resolver = StubResolver::default()
+        .with("pub.example", &[&[PUBLIC]])
+        .with("evil.example", &[&["10.0.0.1"]]);
+    let transport = StubTransport::default()
+        .redirect("https://pub.example/card", "https://evil.example/card")
+        .ok("https://evil.example/card", "secret", DAY);
+    let r = rig(resolver, transport);
+    let card = url("https://pub.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotPublic(
+            url("https://evil.example/card"),
+            NotPublic::Private
+        ))
+    );
+    assert_eq!(r.transport.calls().len(), 1);
+    assert_eq!(r.resolver.lookups(), vec!["pub.example", "evil.example"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_and_ipv4_alternate_before_4_are_taken() {
+    let v6: Vec<String> = (1..=4).map(|i| format!("2606:4700:4700::{i}")).collect();
+    let mut answer: Vec<&str> = v6.iter().map(String::as_str).collect();
+    answer.push(PUBLIC);
+    let resolver = StubResolver::default().with("dual.example", &[&answer]);
+    let transport = StubTransport {
+        silent: v6.iter().map(|a| SocketAddr::new(ip(a), 443)).collect(),
+        ..Default::default()
+    }
+    .ok("https://dual.example/card", "profile", DAY);
+    let r = rig(resolver, transport);
+    let got = r
+        .fetcher
+        .fetch(
+            &url("https://dual.example/card"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
+    assert_eq!(&*got.body, b"profile");
+    let tried: Vec<SocketAddr> = r.transport.calls().into_iter().map(|(_, a)| a).collect();
+    assert_eq!(
+        tried,
+        vec![
+            SocketAddr::new(ip(&v6[0]), 443),
+            SocketAddr::new(ip(PUBLIC), 443)
+        ]
+    );
+    // Starting with the resolver's first family, then the other, while both last.
+    let resolver = StubResolver::default().with(
+        "dual.example",
+        &[&[PUBLIC, PUBLIC_2, &v6[0], &v6[1], &v6[2]]],
+    );
+    let r = rig(
+        resolver,
+        StubTransport {
+            refuse_all: true,
+            ..Default::default()
+        },
+    );
+    let _ = r
+        .fetcher
+        .fetch(
+            &url("https://dual.example/card"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await;
+    let tried: Vec<IpAddr> = r
+        .transport
+        .calls()
+        .into_iter()
+        .map(|(_, a)| a.ip())
+        .collect();
+    assert_eq!(
+        tried,
+        vec![ip(PUBLIC), ip(&v6[0]), ip(PUBLIC_2), ip(&v6[1])]
+    );
+}
+
+#[test]
+fn a_fetch_task_never_polled_does_not_fail_its_address_afterwards() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let r = rig(
+        StubResolver::default().with("pub.example", &[&[PUBLIC]]),
+        StubTransport::default().ok("https://pub.example/card", "profile", DAY),
+    );
+    let card = url("https://pub.example/card");
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    {
+        let _inside = first.enter();
+        // The caller is polled once, which starts the fetch's task, and then leaves. Nothing
+        // runs the runtime, so the task is polled zero times before the runtime ends.
+        let mut fetch = Box::pin(r.fetcher.fetch(&card, Kind::Profile, Start::Verified));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(fetch.as_mut().poll(&mut cx), Poll::Pending));
+    }
+    drop(first);
+    assert!(r.transport.calls().is_empty());
+    let got = runtime()
+        .block_on(r.fetcher.fetch(&card, Kind::Profile, Start::Verified))
+        .unwrap();
+    assert_eq!(&*got.body, b"profile");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_cache_keeps_a_60_second_key_set_over_10_minute_profiles() {
+    // The key set lapses first, yet a full cache drops profiles before it.
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let body = "x".repeat(1000);
+    let mut transport = StubTransport::default().ok("https://pub.example/jwks", &body, None);
+    for i in 0..20 {
+        transport = transport.ok(&format!("https://pub.example/{i}"), &body, DAY);
+    }
+    let limits = Limits {
+        max_cache_bytes: 10_000,
+        ..Limits::default()
+    };
+    let r = rig_full(resolver, transport, Vec::new(), limits);
+    let jwks = url("https://pub.example/jwks");
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    for i in 0..20 {
+        let card = url(&format!("https://pub.example/{i}"));
+        r.fetcher
+            .fetch(&card, Kind::Profile, Start::Verified)
+            .await
+            .unwrap();
+    }
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    let count = |u: &str| r.transport.calls().iter().filter(|(c, _)| c == u).count();
+    assert_eq!(count("https://pub.example/jwks"), 1);
+    // Its 60 seconds still hold: after them it is fetched again.
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(count("https://pub.example/jwks"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lapsed_entry_gives_its_bytes_back() {
+    let resolver = StubResolver::default().with("pub.example", &[&[PUBLIC]]);
+    let body = "x".repeat(1000);
+    let mut transport = StubTransport::default().ok("https://pub.example/jwks", &body, DAY);
+    for i in 0..8 {
+        transport = transport.ok(
+            &format!("https://pub.example/{i}"),
+            &body,
+            Some(Duration::from_secs(1)),
+        );
+    }
+    let limits = Limits {
+        max_cache_bytes: 10_000,
+        ..Limits::default()
+    };
+    let r = rig_full(resolver, transport, Vec::new(), limits);
+    // Eight profiles fill most of the ten kilobytes, for one second.
+    for i in 0..8 {
+        let card = url(&format!("https://pub.example/{i}"));
+        r.fetcher
+            .fetch(&card, Kind::Profile, Start::Verified)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // They have lapsed, so their bytes are free for the key set, which is then kept.
+    let jwks = url("https://pub.example/jwks");
+    for _ in 0..2 {
+        r.fetcher
+            .fetch(&jwks, Kind::KeySet, Start::Verified)
+            .await
+            .unwrap();
+    }
+    let count = |u: &str| r.transport.calls().iter().filter(|(c, _)| c == u).count();
+    assert_eq!(count("https://pub.example/jwks"), 1);
 }
