@@ -1627,6 +1627,20 @@ async fn turtle_declarations_cannot_hold_more_than_the_bound() {
             "@base<{long}>.{}\n",
             lines(&|i| format!("<#s> <urn:p> <#o>.PREFIX p{i}:<>"))
         ),
+        // An escaped quote or `#` in a local name opens no string and no comment.
+        format!(
+            "@prefix e: <urn:e:> .\n@base <{long}> .\n<#s> <urn:p> e:it\\'s .\n{}\n",
+            lines(&|i| format!("@prefix p{i}: <> ."))
+        ),
+        format!(
+            "@prefix e: <urn:e:> .\n@base <{long}> .\n<#s> <urn:p> e:x\\#y . {}\n",
+            lines(&|i| format!("@prefix p{i}: <> .")).replace('\n', " ")
+        ),
+        // No space after `@prefix`, and a name that starts past ASCII.
+        format!(
+            "@base <{long}> .\n{}\n",
+            lines(&|i| format!("@prefixé{i}: <> ."))
+        ),
     ];
     for body in &shapes {
         assert!(body.len() < 400_000);

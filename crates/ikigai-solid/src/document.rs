@@ -797,6 +797,9 @@ fn turtle_declarations(body: &[u8]) -> Declared {
     #[derive(Clone, Copy, PartialEq)]
     enum At {
         Code,
+        /// After a `\` in code: a local name may escape a quote or a `#` (`p:it\'s`), which
+        /// then opens no string and no comment.
+        CodeEscaped,
         /// After one `<` in code: a second makes `<<`, anything else starts an address.
         Lt,
         Iri,
@@ -825,6 +828,7 @@ fn turtle_declarations(body: &[u8]) -> Declared {
         let b = body[i];
         at = match at {
             At::Code => match b {
+                b'\\' => At::CodeEscaped,
                 b'<' => At::Lt,
                 b'#' => At::Comment,
                 b'"' | b'\'' => At::Quotes(b, 1),
@@ -834,7 +838,10 @@ fn turtle_declarations(body: &[u8]) -> Declared {
                         if end <= body.len()
                             && body[i..end].eq_ignore_ascii_case(word)
                             && (i == 0 || !continues(body[i - 1]))
-                            && body.get(end).is_none_or(|&next| !continues(next))
+                            // After an `@` the word ends at the first byte no language tag
+                            // may hold, so `@prefixé:<>` declares `é:`.
+                            && ((i > 0 && body[i - 1] == b'@')
+                                || body.get(end).is_none_or(|&next| !continues(next)))
                         {
                             declared.count = declared.count.saturating_add(1);
                             pending = true;
@@ -843,6 +850,7 @@ fn turtle_declarations(body: &[u8]) -> Declared {
                     At::Code
                 }
             },
+            At::CodeEscaped => At::Code,
             At::Lt if b == b'<' => At::Code,
             At::Lt | At::Iri | At::IriEscaped if b == b'>' && at != At::IriEscaped => {
                 if pending {
