@@ -26,6 +26,7 @@
 //! | `Sink`, replacing | Write on the document |
 //! | `Sink`, creating | Append on its container and Write on the document |
 //! | `Delete` | Write on the document and Write on its container |
+//! | `Sink` or `Delete` with `If-Match` or `If-None-Match` listing tags | Read on the document as well |
 //!
 //! Every check that does not depend on the document's existence runs before the store is
 //! opened, so a refusal never says whether the document exists.
@@ -914,6 +915,7 @@ impl DocumentEndpoint {
         inv: &Invocation<'_>,
         target: &Target,
         base: &str,
+        conditions: Conditions,
     ) -> Result<Representation> {
         let body = Self::body(inv).await?;
         // Solid Protocol 0.11.0, section 2.1: "Server MUST reject PUT, POST, and PATCH requests
@@ -937,7 +939,6 @@ impl DocumentEndpoint {
             name: ARG_CONTENT.to_string(),
             detail: format!("unsupported: this body cannot be served as {JSON_LD}: {e}"),
         })?;
-        let conditions = Conditions::of(inv)?;
         let pod = self.0.pod(&target.pod)?;
         let (graph, name, capability) = (
             target.graph.clone(),
@@ -983,8 +984,7 @@ impl DocumentEndpoint {
         Ok(ack(format!("{verb} {}", target.name)))
     }
 
-    fn delete(&self, inv: &Invocation<'_>, target: &Target) -> Result<Representation> {
-        let conditions = Conditions::of(inv)?;
+    fn delete(&self, target: &Target, conditions: Conditions) -> Result<Representation> {
         let pod = self.0.pod(&target.pod)?;
         let (graph, name) = (target.graph.clone(), target.name.clone());
         pod.writer
@@ -1031,6 +1031,13 @@ impl Endpoint for DocumentEndpoint {
                 })
             }
         }
+        // A condition that lists tags also needs Read: a tag is a hash of the content, so with
+        // Write alone a caller could test guesses with If-Match, free when wrong. `*` tells only
+        // whether the document exists, which Write alone may learn.
+        let conditions = Conditions::of(inv)?;
+        if verb != Verb::Source && conditions.lists_tags() {
+            target.require(inv.capability, Mode::Read, &region)?;
+        }
         let base = self.0.known(&target)?;
         if target.is_container() {
             return Err(Error::Unsupported {
@@ -1043,8 +1050,8 @@ impl Endpoint for DocumentEndpoint {
         }
         match verb {
             Verb::Source => self.source(inv, &target),
-            Verb::Sink => self.sink(inv, &target, &base).await,
-            _ => self.delete(inv, &target),
+            Verb::Sink => self.sink(inv, &target, &base, conditions).await,
+            _ => self.delete(&target, conditions),
         }
     }
 
@@ -1067,14 +1074,15 @@ impl Endpoint for DocumentEndpoint {
         };
         let if_match = || {
             ArgSpec::new(ARG_IF_MATCH)
-                .summary("write only while the document's ETag, in either face, is one of these; * while it exists")
+                .summary("write only while the document's ETag, in either face, is one of these (strong comparison; listing tags also needs urn:cap:solid:read); * while it exists")
                 .class(XSD_STRING)
                 .optional()
         };
         let if_none_match = || {
             ArgSpec::new(ARG_IF_NONE_MATCH)
                 .summary(
-                    "write only while no face's ETag is one of these; * while it does not exist",
+                    "write only while no face's ETag is one of these (weak comparison; listing \
+                     tags also needs urn:cap:solid:read); * while it does not exist",
                 )
                 .class(XSD_STRING)
                 .optional()

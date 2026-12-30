@@ -62,9 +62,13 @@ pods a `NameMap` holds. Mount `Documents::space()` in a kernel.
   `urn:cap:solid:read:inherited:urn:solid:document:pod:alice:path:`. Until access lists are
   read, a pod's root container governs every document in it. Reading needs `read`. Replacing
   needs `write`. Creating needs `append` (or `write`) on the container and `write` on the
-  document. Deleting needs `write`.
+  document. Deleting needs `write`. A write or delete whose `if-match` or `if-none-match` lists
+  tags also needs `read`, since a tag is a hash of the content. `*` does not, so Write alone
+  still tells whether the document exists.
 - **Conditions.** `if-match` and `if-none-match` are checked inside the one store update that
-  writes, so two writers with the same condition cannot both win. The tags are the ones ikigai-web
+  writes, so two writers with the same condition cannot both win. `if-match` compares strongly
+  and `if-none-match` weakly (RFC 9110, sections 13.1.1 and 13.1.2). A malformed value (`*` in
+  a list, an unquoted tag, a list with no tag) is refused. The tags are the ones ikigai-web
   0.8.2 sends as `ETag`, one per face (`document::etag`). A document's blank nodes keep the
   labels they were stored with, so reading it twice gives the same `ETag`. Sending a body with
   `[]` again stores new labels, and so gives a new `ETag`, even when nothing else changed.

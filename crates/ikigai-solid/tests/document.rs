@@ -1254,3 +1254,57 @@ async fn a_body_with_no_json_ld_face_is_refused() {
     );
     assert!(get(&kernel, &owner, &name, None).await.is_err());
 }
+
+#[tokio::test]
+async fn a_condition_listing_tags_needs_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let name = doc("alice", "guess");
+    put(&kernel, &Capability::root(), &name, TURTLE, CARD, &[])
+        .await
+        .unwrap();
+    let writer = alice(&[Mode::Write]);
+    let missing = doc("alice", "missing");
+    // With Write alone, a listed tag is refused before the store opens, with the same words
+    // whether the document exists or the guess is right.
+    for (target, arg) in [
+        (&name, "if-match"),
+        (&missing, "if-match"),
+        (&name, "if-none-match"),
+    ] {
+        let refused = put(&kernel, &writer, target, TURTLE, "", &[(arg, "\"guess\"")])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::Denied(_)), "{refused}");
+        assert_eq!(
+            refused.to_string(),
+            format!("denied: {target} needs read access, which this request does not have")
+        );
+        let refused = delete(&kernel, &writer, target, &[(arg, "\"guess\"")])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::Denied(_)), "{refused}");
+    }
+    // `*` does not need Read: it tells only whether the document exists.
+    put(&kernel, &writer, &name, TURTLE, CARD, &[("if-match", "*")])
+        .await
+        .unwrap();
+    // With Read as well, the tag is compared.
+    let t = etag(
+        TURTLE,
+        &get(&kernel, &Capability::root(), &name, None)
+            .await
+            .unwrap()
+            .bytes,
+    );
+    put(
+        &kernel,
+        &alice(&[Mode::Read, Mode::Write]),
+        &name,
+        TURTLE,
+        CARD,
+        &[("if-match", &t)],
+    )
+    .await
+    .unwrap();
+}
