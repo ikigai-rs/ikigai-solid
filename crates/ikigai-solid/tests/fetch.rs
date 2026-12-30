@@ -1257,3 +1257,191 @@ async fn the_checked_addresses_are_tried_in_order() {
         ]
     );
 }
+
+// ---- Third round: a refresh joins a running fetch; a dead fetch task cleans up ----
+
+/// Sets what `u` answers from now on.
+fn answer_now(r: &Rig, u: &str, body: &str, expires_in: Option<Duration>) {
+    r.transport.answers.lock().unwrap().insert(
+        u.to_owned(),
+        Answer {
+            status: 200,
+            location: None,
+            expires_in,
+            body: body.as_bytes().to_vec(),
+        },
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn during_a_key_rotation_every_refresh_joins_the_running_fetch() {
+    // Ten sign-ins with a new `kid`, 40 ms apart, during one 500 ms fetch. The old keys stated no
+    // expiry, so they run out (60 s after they came) while the new ones are being fetched.
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        delay: Some(Duration::from_millis(500)),
+        ..Default::default()
+    }
+    .ok("https://idp.example/jwks", "old", None);
+    let r = Arc::new(rig(resolver, transport));
+    let jwks = url("https://idp.example/jwks");
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_millis(60_300)).await;
+    answer_now(&r, "https://idp.example/jwks", "new", None);
+    let mut running = Vec::new();
+    for _ in 0..10 {
+        let r = r.clone();
+        let jwks = jwks.clone();
+        running.push(tokio::spawn(async move {
+            r.fetcher.refresh(&jwks, Start::Verified).await
+        }));
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    for task in running {
+        assert_eq!(&*task.await.unwrap().unwrap().body, b"new");
+    }
+    assert_eq!(r.transport.calls().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_fetch_during_a_refresh_may_answer_from_the_cache() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        delay: Some(Duration::from_millis(500)),
+        ..Default::default()
+    }
+    .ok("https://idp.example/jwks", "old", DAY);
+    let r = Arc::new(rig(resolver, transport));
+    let jwks = url("https://idp.example/jwks");
+    r.fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    answer_now(&r, "https://idp.example/jwks", "new", DAY);
+    let refreshing = {
+        let r = r.clone();
+        let jwks = jwks.clone();
+        tokio::spawn(async move { r.fetcher.refresh(&jwks, Start::Verified).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let plain = r
+        .fetcher
+        .fetch(&jwks, Kind::KeySet, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(&*plain.body, b"old");
+    assert_eq!(&*refreshing.await.unwrap().unwrap().body, b"new");
+    assert_eq!(r.transport.calls().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refresh_while_the_very_first_fetch_runs_joins_it() {
+    let resolver = StubResolver::default().with("idp.example", &[&[PUBLIC]]);
+    let transport = StubTransport {
+        delay: Some(Duration::from_millis(500)),
+        ..Default::default()
+    }
+    .ok("https://idp.example/jwks", "keys", None);
+    let r = Arc::new(rig(resolver, transport));
+    let jwks = url("https://idp.example/jwks");
+    let first = {
+        let r = r.clone();
+        let jwks = jwks.clone();
+        tokio::spawn(async move { r.fetcher.fetch(&jwks, Kind::KeySet, Start::Verified).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refreshed = r.fetcher.refresh(&jwks, Start::Verified).await.unwrap();
+    assert_eq!(&*refreshed.body, b"keys");
+    assert_eq!(&*first.await.unwrap().unwrap().body, b"keys");
+    assert_eq!(r.transport.calls().len(), 1);
+}
+
+/// Panics on its first call, then answers like the stub it wraps.
+struct PanicsOnce {
+    stub: StubTransport,
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl Transport for PanicsOnce {
+    async fn get(
+        &self,
+        u: &Url,
+        addr: SocketAddr,
+        limits: &Limits,
+    ) -> Result<Answer, TransportError> {
+        if !self
+            .panicked
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            panic!("the host's transport failed");
+        }
+        self.stub.get(u, addr, limits).await
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_task_that_panics_does_not_fail_its_address_afterwards() {
+    let resolver = Arc::new(StubResolver::default().with("pub.example", &[&[PUBLIC]]));
+    let transport = Arc::new(PanicsOnce {
+        stub: StubTransport::default().ok("https://pub.example/card", "profile", DAY),
+        panicked: Default::default(),
+    });
+    let fetcher = Fetcher::new(
+        resolver,
+        transport,
+        Arc::new(Policy(vec![])),
+        Vec::new(),
+        Limits::default(),
+    );
+    let card = url("https://pub.example/card");
+    assert!(fetcher
+        .fetch(&card, Kind::Profile, Start::Verified)
+        .await
+        .is_err());
+    let got = fetcher
+        .fetch(&card, Kind::Profile, Start::Verified)
+        .await
+        .unwrap();
+    assert_eq!(&*got.body, b"profile");
+}
+
+#[test]
+fn a_fetch_task_whose_runtime_ends_does_not_fail_its_address_afterwards() {
+    let gate = Arc::new(Semaphore::new(0));
+    let r = rig(
+        StubResolver::default().with("pub.example", &[&[PUBLIC]]),
+        StubTransport {
+            gate: Some(gate.clone()),
+            ..Default::default()
+        }
+        .ok("https://pub.example/card", "profile", DAY),
+    );
+    let card = url("https://pub.example/card");
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    // A task that ran until it waited on the transport, then a task that never ran at all: each
+    // runtime ends with its task unfinished.
+    for wait in [Duration::from_millis(50), Duration::ZERO] {
+        let first = runtime();
+        let left = first.block_on(async {
+            tokio::time::timeout(wait, r.fetcher.fetch(&card, Kind::Profile, Start::Verified)).await
+        });
+        // The caller leaves before any answer; joining a dead fetch would fail it at once.
+        assert!(left.is_err(), "joined a fetch whose task is gone: {left:?}");
+        drop(first);
+    }
+    gate.add_permits(100);
+    let got = runtime()
+        .block_on(r.fetcher.fetch(&card, Kind::Profile, Start::Verified))
+        .unwrap();
+    assert_eq!(&*got.body, b"profile");
+}

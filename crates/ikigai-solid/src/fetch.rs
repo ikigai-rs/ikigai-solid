@@ -326,11 +326,50 @@ struct State {
     cache: HashMap<Key, Entry>,
     failed_issuers: HashMap<String, Instant>,
     /// The fetch running for each address: everyone asking for it waits for its one result.
-    flights: HashMap<Key, watch::Receiver<Option<Outcome>>>,
+    flights: HashMap<Key, Flight>,
+    /// The number of the last fetch started, so a guard removes only its own flight.
+    next_flight: u64,
     /// One fetch at a time per issuer for unauthenticated starts.
     issuer_locks: HashMap<String, Arc<AsyncMutex<()>>>,
     /// When each key set was last fetched, apart from the cache: the refresh interval runs on it.
     key_sets_fetched: HashMap<String, Instant>,
+}
+
+impl State {
+    fn expire(&mut self, now: Instant) {
+        self.cache.retain(|_, e| e.until > now);
+    }
+}
+
+struct Flight {
+    rx: watch::Receiver<Option<Outcome>>,
+    id: u64,
+}
+
+enum Look {
+    Answer(Outcome),
+    Join(watch::Receiver<Option<Outcome>>),
+    Start,
+}
+
+/// Removes its fetch's `flights` entry when dropped, however the fetch's task ends.
+struct FlightGuard {
+    inner: Arc<Inner>,
+    key: Key,
+    id: u64,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock();
+        if state
+            .flights
+            .get(&self.key)
+            .is_some_and(|f| f.id == self.id)
+        {
+            state.flights.remove(&self.key);
+        }
+    }
 }
 
 /// The outbound fetcher. One per host; cloning it shares it.
@@ -387,9 +426,9 @@ impl Fetcher {
         self.get(url, kind, start, false).await
     }
 
-    /// Fetches a key set again because a token names a `kid` it lacks: at most once per
-    /// [`Limits::refresh_interval`] since the key set was last fetched; sooner, the cached
-    /// answer stands.
+    /// Fetches a key set again because a token names a `kid` it lacks. A fetch of that key set
+    /// already running is joined, whenever it started; otherwise it is fetched at most once per
+    /// [`Limits::refresh_interval`] since its last fetch began, and sooner the kept answer stands.
     pub async fn refresh(&self, url: &Url, start: Start<'_>) -> Outcome {
         self.get(url, Kind::KeySet, start, true).await
     }
@@ -413,19 +452,30 @@ impl Fetcher {
         let mut rx = {
             let now = Instant::now();
             let mut state = inner.lock();
-            if let Some(found) = inner.cached(&mut state, &key, issuer.as_ref(), refresh, now) {
-                return found;
-            }
-            match state.flights.get(&key) {
-                Some(rx) => rx.clone(),
-                None => {
+            match inner.look(&mut state, &key, issuer.as_ref(), refresh, now) {
+                Look::Answer(found) => return found,
+                Look::Join(rx) => rx,
+                Look::Start => {
                     let (tx, rx) = watch::channel(None);
-                    state.flights.insert(key.clone(), rx.clone());
+                    state.next_flight += 1;
+                    let id = state.next_flight;
+                    state
+                        .flights
+                        .insert(key.clone(), Flight { rx: rx.clone(), id });
+                    drop(state);
+                    // Made before the task and moved into it: whether the task finishes, panics,
+                    // or is dropped unpolled with its runtime, the entry goes with the guard.
+                    let guard = FlightGuard {
+                        inner: self.inner.clone(),
+                        key,
+                        id,
+                    };
                     let inner = self.inner.clone();
                     let url = url.clone();
                     tokio::spawn(async move {
+                        let guard = guard;
                         let result = inner.run(&url, kind, issuer.as_ref()).await;
-                        inner.lock().flights.remove(&(kind, url.to_string()));
+                        drop(guard);
                         let _ = tx.send(Some(result));
                     });
                     rx
@@ -449,36 +499,46 @@ impl Fetcher {
 }
 
 impl Inner {
-    /// The cached answer for `key`, if one stands. `None` means fetch.
-    fn cached(
+    /// What a request for `key` does: take a kept answer, join the running fetch, or start one.
+    ///
+    /// A plain fetch takes a kept answer first. A refresh joins a running fetch of the key set
+    /// before the refresh interval is checked, so every sign-in during a key rotation gets the
+    /// keys that fetch brings.
+    fn look(
         &self,
         state: &mut State,
         key: &Key,
         issuer: Option<&Url>,
         refresh: bool,
         now: Instant,
-    ) -> Option<Outcome> {
-        state.cache.retain(|_, e| e.until > now);
+    ) -> Look {
+        state.expire(now);
         let entry = state.cache.get(key).map(|e| e.result.clone());
+        if !refresh {
+            if let Some(found) = entry {
+                return Look::Answer(found);
+            }
+        }
+        if let Some(flight) = state.flights.get(key) {
+            return Look::Join(flight.rx.clone());
+        }
         if refresh {
             let recent = state
                 .key_sets_fetched
                 .get(&key.1)
                 .is_some_and(|at| *at + self.limits.refresh_interval > now);
             if recent {
-                return Some(entry.unwrap_or_else(|| {
+                return Look::Answer(entry.unwrap_or_else(|| {
                     Err(FetchError::RefreshedRecently(
                         Url::parse(&key.1).expect("a key is a parsed address"),
                     ))
                 }));
             }
-        } else if let Some(found) = entry {
-            return Some(found);
         }
         if let Some(issuer) = issuer {
             match state.failed_issuers.get(issuer.as_str()) {
                 Some(until) if *until > now => {
-                    return Some(Err(FetchError::IssuerFailedRecently(issuer.clone())))
+                    return Look::Answer(Err(FetchError::IssuerFailedRecently(issuer.clone())))
                 }
                 Some(_) => {
                     state.failed_issuers.remove(issuer.as_str());
@@ -486,7 +546,7 @@ impl Inner {
                 None => {}
             }
         }
-        None
+        Look::Start
     }
 
     /// The one fetch everyone asking for `url` waits on.
