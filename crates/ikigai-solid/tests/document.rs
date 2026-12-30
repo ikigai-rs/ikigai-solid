@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
 use ikigai_solid::document::{
-    etag, Documents, Limits, Mode, Region, JSON_LD, MAX_DOCUMENT_BYTES, TURTLE,
+    etag, Documents, Limits, Mode, Region, JSON_LD, MAX_CONTEXT_TERMS, MAX_DOCUMENT_BYTES, TURTLE,
 };
 use ikigai_solid::NameMap;
 
@@ -522,6 +522,102 @@ async fn json_ld_nesting_is_bounded_before_the_parse() {
             .to_string()
             .contains("deeper than 64 (MAX_JSON_NESTING)"),
         "{refused}"
+    );
+}
+
+/// `{"@context":{"t0":"t1:x","t1":"t2:x",…}}`: two levels deep, and a chain `terms` long.
+fn context_chain(terms: usize) -> String {
+    let mut body = String::from("{\"@context\":{");
+    for i in 0..terms {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!("\"t{i}\":\"t{}:x\"", i + 1));
+    }
+    body.push_str("},\"@id\":\"#it\",\"t0\":\"v\"}");
+    body
+}
+
+/// Runs in a child process (see the test below): an overflow would abort it.
+#[tokio::test]
+#[ignore = "run by a_chain_of_context_terms_cannot_overflow_the_stack in a child process"]
+async fn context_chain_child() {
+    if std::env::var("IKIGAI_SOLID_CONTEXT_CHILD").is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (_, kernel) = mount(dir.path());
+    let owner = Capability::root();
+    let name = doc("alice", "chain");
+    // The longest chain the bound lets through is parsed without overflowing.
+    put(
+        &kernel,
+        &owner,
+        &name,
+        JSON_LD,
+        &context_chain(MAX_CONTEXT_TERMS),
+        &[],
+    )
+    .await
+    .unwrap();
+    // One more term, and a chain longer than the 3,243 the measured stack survives, are
+    // refused before the parse.
+    for terms in [MAX_CONTEXT_TERMS + 1, 5_000] {
+        let refused = put(&kernel, &owner, &name, JSON_LD, &context_chain(terms), &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+        assert!(
+            refused.to_string().contains(&format!(
+                "contexts may define at most {MAX_CONTEXT_TERMS} terms, and this body defines \
+                 {terms}"
+            )),
+            "{refused}"
+        );
+    }
+    // Scoped contexts count toward the same total.
+    let half = MAX_CONTEXT_TERMS / 2 + 1;
+    let scoped = |n: usize, prefix: &str| {
+        (0..n)
+            .map(|i| format!("\"{prefix}{i}\":\"urn:x:{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let body = format!(
+        "{{\"@context\":{{{},\"s\":{{\"@id\":\"urn:s\",\"@context\":{{{}}}}}}},\"@id\":\"#it\"}}",
+        scoped(half, "a"),
+        scoped(half, "b")
+    );
+    let refused = put(&kernel, &owner, &name, JSON_LD, &body, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::OverBudget { .. }), "{refused}");
+}
+
+#[test]
+fn a_chain_of_context_terms_cannot_overflow_the_stack() {
+    // A stack overflow aborts the process, so the requests run in a child process and this
+    // test checks that it finished and passed.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "context_chain_child",
+            "--test-threads=1",
+        ])
+        .env("IKIGAI_SOLID_CONTEXT_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "the child failed: {:?}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

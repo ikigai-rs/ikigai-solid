@@ -57,6 +57,21 @@ pub const DOCUMENT_PREFIX: &str = "urn:solid:document:pod:";
 /// RDF document (section 5, "Quotas"). Checked before the body is parsed.
 pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
 
+/// The most terms a JSON-LD body's contexts may define in total, scoped contexts included.
+/// Checked before the parse.
+///
+/// oxjsonld expands a term whose IRI starts with another term by expanding that term first, one
+/// recursion per link, so `{"t0":"t1:x","t1":"t2:x",…}` (two levels deep, which the nesting
+/// bound passes) recurses once per term, and an overflow aborts the process. A chain cannot be
+/// longer than the count of terms, so bounding the count bounds the chain.
+///
+/// Measured 2026-12-30 in a debug build (`tests/measure_context_stack.rs`): on the
+/// [`ikigai_jsonld::JSON_LD_STACK`] thread (32 MiB), the longest chain that survives is 3,243
+/// terms, about 10.3 KiB of stack per term. 768 leaves more than four times that room
+/// (768 × 4 = 3,072 < 3,243). Deferred: ikigai-jsonld bounds this at 64 for its own endpoints,
+/// in a check that is not public; use that check once it is published.
+pub const MAX_CONTEXT_TERMS: usize = 768;
+
 /// The Turtle face, the default.
 pub const TURTLE: &str = "text/turtle";
 
@@ -471,6 +486,7 @@ fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
         return read(body, format, base);
     }
     ikigai_jsonld::check_json_nesting(body, ARG_CONTENT)?;
+    check_context_terms(body)?;
     // JSON-LD's expansion recurses once per nested object, so it runs on a thread with the
     // stack ikigai-jsonld sizes for its bound. No document loader is given to the parser, so
     // a remote context is never fetched: it is refused as a parse error.
@@ -482,6 +498,56 @@ fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
         .map_err(|e| Error::Unavailable(format!("no thread to parse the document on: {e}")))?
         .join()
         .map_err(|_| Error::Endpoint("the JSON-LD parser stopped".to_string()))?
+}
+
+/// Refuse a JSON-LD body whose `@context` values define more than [`MAX_CONTEXT_TERMS`] terms
+/// in total. The nesting is bounded before this runs, so walking the value cannot overflow.
+fn check_context_terms(body: &[u8]) -> Result<()> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        // Not JSON: the parser refuses it, before any context is read.
+        return Ok(());
+    };
+    let total = context_terms(&value);
+    if total > MAX_CONTEXT_TERMS {
+        return Err(Error::OverBudget {
+            detail: format!(
+                "a JSON-LD document's contexts may define at most {MAX_CONTEXT_TERMS} terms, \
+                 and this body defines {total}; nothing was written"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The terms every `@context` in `value` defines, scoped contexts inside term definitions
+/// included (they are `@context` keys deeper in the tree).
+fn context_terms(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    fn defined(context: &Value) -> usize {
+        match context {
+            Value::Object(terms) => terms.len(),
+            Value::Array(items) => items.iter().map(defined).sum(),
+            _ => 0,
+        }
+    }
+    match value {
+        Value::Object(members) => members
+            .iter()
+            .map(|(key, member)| {
+                let own = if key == "@context" {
+                    defined(member)
+                } else {
+                    0
+                };
+                own.saturating_add(context_terms(member))
+            })
+            .fold(0usize, usize::saturating_add),
+        Value::Array(items) => items
+            .iter()
+            .map(context_terms)
+            .fold(0usize, usize::saturating_add),
+        _ => 0,
+    }
 }
 
 fn read(body: &[u8], format: RdfFormat, base: &str) -> Result<Vec<Triple>> {
