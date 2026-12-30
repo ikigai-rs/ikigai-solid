@@ -67,6 +67,8 @@ pub struct Limits {
     pub verified_at_once: usize,
     /// The most fetches at once to one remote host, after a token has verified: 4.
     pub per_host_at_once: usize,
+    /// The most of a name's checked addresses tried, in order, for one fetch: 4.
+    pub max_addresses: usize,
 }
 
 impl Default for Limits {
@@ -85,6 +87,7 @@ impl Default for Limits {
             max_entries: 4096,
             verified_at_once: 32,
             per_host_at_once: 4,
+            max_addresses: 4,
         }
     }
 }
@@ -147,11 +150,14 @@ pub trait Resolver: Send + Sync {
 /// follows a redirect, sends no cookie and no credential, and keeps to `limits`.
 #[async_trait]
 pub trait Transport: Send + Sync {
-    /// `GET url`, connecting to `addr`.
+    /// `GET url`, connecting to `addr`. A connection not made within `connect_within` (the TLS
+    /// handshake included) is [`TransportError::Connection`], so the fetcher tries the next
+    /// address.
     async fn get(
         &self,
         url: &Url,
         addr: SocketAddr,
+        connect_within: Duration,
         limits: &Limits,
     ) -> Result<Answer, TransportError>;
 }
@@ -723,12 +729,24 @@ impl Inner {
             if Instant::now() >= deadline {
                 return Err(FetchError::TimedOut(url.clone()));
             }
-            // Every checked address in order, the next only when one cannot be reached.
+            // The first checked addresses in order, the next only when one cannot be reached. Each
+            // has an equal share of the time left to connect; running out of it is a failed
+            // connection.
+            let tries: Vec<SocketAddr> = addresses
+                .into_iter()
+                .take(self.limits.max_addresses)
+                .collect();
             let mut answer = Err(FetchError::Connection(current.clone()));
-            for addr in addresses {
+            for (tried, addr) in tries.iter().enumerate() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    answer = Err(FetchError::TimedOut(current.clone()));
+                    break;
+                }
+                let share = left / u32::try_from(tries.len() - tried).unwrap_or(u32::MAX);
                 answer = self
                     .transport
-                    .get(&current, addr, &self.limits)
+                    .get(&current, *addr, share, &self.limits)
                     .await
                     .map_err(|e| match e {
                         TransportError::Connection => FetchError::Connection(current.clone()),
@@ -883,12 +901,14 @@ impl Transport for ReqwestTransport {
         &self,
         url: &Url,
         addr: SocketAddr,
+        connect_within: Duration,
         limits: &Limits,
     ) -> Result<Answer, TransportError> {
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
+            .connect_timeout(connect_within)
             .timeout(limits.timeout)
             .user_agent("ikigai-solid");
         #[cfg(test)]
@@ -935,7 +955,10 @@ impl Transport for ReqwestTransport {
 }
 
 fn classify(e: reqwest::Error) -> TransportError {
-    if e.is_timeout() {
+    // A connection not made in its share of the time is a failed connection, not a timeout.
+    if e.is_connect() {
+        TransportError::Connection
+    } else if e.is_timeout() {
         TransportError::TimedOut
     } else {
         TransportError::Connection

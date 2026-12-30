@@ -76,6 +76,15 @@ struct StubTransport {
     /// When set, every request waits for a permit first.
     gate: Option<Arc<Semaphore>>,
     delay: Option<Duration>,
+    /// Addresses that never answer: each waits out its share of the time to connect, then
+    /// fails like a refused connection.
+    silent: Vec<SocketAddr>,
+    /// Every address refuses.
+    refuse_all: bool,
+    /// The share of the time to connect each call was given.
+    shares: Mutex<Vec<Duration>>,
+    /// Addresses that fail other than by a failed connection.
+    fail_at: Vec<(SocketAddr, TransportError)>,
     /// Calls running now, and the most that ran at once.
     running: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
@@ -132,14 +141,23 @@ impl Transport for StubTransport {
         &self,
         u: &Url,
         addr: SocketAddr,
+        connect_within: Duration,
         _limits: &Limits,
     ) -> Result<Answer, TransportError> {
         self.calls.lock().unwrap().push((u.to_string(), addr));
+        self.shares.lock().unwrap().push(connect_within);
         let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
         let _running = Running(self.running.clone());
-        if self.unreachable.contains(&addr) {
+        if self.refuse_all || self.unreachable.contains(&addr) {
             return Err(TransportError::Connection);
+        }
+        if self.silent.contains(&addr) {
+            tokio::time::sleep(connect_within).await;
+            return Err(TransportError::Connection);
+        }
+        if let Some((_, e)) = self.fail_at.iter().find(|(a, _)| *a == addr) {
+            return Err(*e);
         }
         if let Some(gate) = &self.gate {
             let _permit = gate.acquire().await.unwrap();
@@ -1388,6 +1406,7 @@ impl Transport for PanicsOnce {
         &self,
         u: &Url,
         addr: SocketAddr,
+        connect_within: Duration,
         limits: &Limits,
     ) -> Result<Answer, TransportError> {
         if !self
@@ -1396,7 +1415,7 @@ impl Transport for PanicsOnce {
         {
             panic!("the host's transport failed");
         }
-        self.stub.get(u, addr, limits).await
+        self.stub.get(u, addr, connect_within, limits).await
     }
 }
 
@@ -1571,4 +1590,65 @@ async fn a_redirect_between_two_full_hosts_gives_back_the_first_place() {
     );
     assert_eq!(r.transport.peak.load(Ordering::SeqCst), 8);
     assert_eq!(r.transport.calls().len(), 16);
+}
+
+// ---- Third round: a silent address, and a bound on the addresses tried ----
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_first_address_leaves_time_for_the_next() {
+    let v6 = "2606:4700:4700::1111";
+    let resolver = StubResolver::default().with("dual.example", &[&[v6, PUBLIC]]);
+    let transport = StubTransport {
+        silent: vec![SocketAddr::new(ip(v6), 443)],
+        ..Default::default()
+    }
+    .ok("https://dual.example/card", "profile", DAY);
+    let r = rig(resolver, transport);
+    let began = tokio::time::Instant::now();
+    let got = r
+        .fetcher
+        .fetch(
+            &url("https://dual.example/card"),
+            Kind::Profile,
+            Start::Verified,
+        )
+        .await
+        .unwrap();
+    assert_eq!(&*got.body, b"profile");
+    // Two addresses: the first had half of the 5 seconds, the second all that was left.
+    assert_eq!(
+        *r.transport.shares.lock().unwrap(),
+        vec![Duration::from_millis(2500), Duration::from_millis(2500)]
+    );
+    assert_eq!(began.elapsed(), Duration::from_millis(2500));
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_address_is_checked_and_at_most_4_are_tried() {
+    let many: Vec<String> = (0..4000)
+        .map(|i| format!("93.184.{}.{}", 200 + i / 256, i % 256))
+        .collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    let resolver = StubResolver::default().with("many.example", &[&refs]);
+    let transport = StubTransport {
+        refuse_all: true,
+        ..Default::default()
+    };
+    let r = rig(resolver, transport);
+    let card = url("https://many.example/card");
+    assert_eq!(
+        r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await,
+        Err(FetchError::Connection(card.clone()))
+    );
+    assert_eq!(r.transport.calls().len(), 4);
+    // Every address is still checked first: one private address among them refuses the name.
+    let mut with_private = refs.clone();
+    with_private.push("10.0.0.1");
+    let resolver = StubResolver::default().with("many.example", &[&with_private]);
+    let r = rig(resolver, StubTransport::default());
+    assert!(matches!(
+        r.fetcher.fetch(&card, Kind::Profile, Start::Verified).await,
+        Err(FetchError::NotPublic(_, NotPublic::Private))
+    ));
+    assert!(r.transport.calls().is_empty());
 }

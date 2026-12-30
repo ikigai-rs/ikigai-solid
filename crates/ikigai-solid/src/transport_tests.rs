@@ -19,6 +19,9 @@ use super::{Limits, ReqwestTransport, Transport, TransportError};
 
 const NAME: &str = "pinned.test";
 
+/// The share of the time to connect each test gives.
+const CONNECT: Duration = Duration::from_millis(1500);
+
 /// What the server sends after reading a request.
 #[derive(Clone)]
 enum Reply {
@@ -145,7 +148,7 @@ async fn the_name_is_pinned_to_the_checked_address() {
     // `pinned.test` resolves nowhere: the fetch succeeds only by the pin.
     let s = server(vec![ok(b"pinned")]).await;
     let answer = transport(&s)
-        .get(&at(&s, "/card"), s.addr, &limits())
+        .get(&at(&s, "/card"), s.addr, CONNECT, &limits())
         .await
         .unwrap();
     assert_eq!(answer.status, 200);
@@ -163,7 +166,7 @@ async fn a_redirect_is_returned_not_followed() {
     ])
     .await;
     let answer = transport(&s)
-        .get(&at(&s, "/card"), s.addr, &limits())
+        .get(&at(&s, "/card"), s.addr, CONNECT, &limits())
         .await
         .unwrap();
     assert_eq!(answer.status, 302);
@@ -186,7 +189,9 @@ async fn proxy_variables_are_ignored() {
         std::env::set_var(var, format!("http://{proxy_addr}"));
     }
     let s = server(vec![ok(b"direct")]).await;
-    let answer = transport(&s).get(&at(&s, "/card"), s.addr, &limits()).await;
+    let answer = transport(&s)
+        .get(&at(&s, "/card"), s.addr, CONNECT, &limits())
+        .await;
     for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
         std::env::remove_var(var);
     }
@@ -207,7 +212,7 @@ async fn the_exact_size_passes_and_one_byte_more_is_refused_with_and_without_a_l
     ] {
         let s = server(vec![reply]).await;
         let got = transport(&s)
-            .get(&at(&s, "/keys"), s.addr, &limits())
+            .get(&at(&s, "/keys"), s.addr, CONNECT, &limits())
             .await
             .map(|a| a.body.len());
         assert_eq!(got, expected);
@@ -224,7 +229,7 @@ async fn a_stated_length_over_the_limit_is_refused_before_the_body() {
     )])
     .await;
     let got = transport(&s)
-        .get(&at(&s, "/keys"), s.addr, &limits())
+        .get(&at(&s, "/keys"), s.addr, CONNECT, &limits())
         .await
         .map(|a| a.body.len());
     assert_eq!(got, Err(TransportError::TooLarge));
@@ -238,7 +243,7 @@ async fn slow_headers_and_a_slow_body_time_out() {
     )])
     .await;
     let got = transport(&s)
-        .get(&at(&s, "/card"), s.addr, &limits())
+        .get(&at(&s, "/card"), s.addr, CONNECT, &limits())
         .await
         .map(|a| a.status);
     assert_eq!(got, Err(TransportError::TimedOut));
@@ -249,7 +254,7 @@ async fn slow_headers_and_a_slow_body_time_out() {
     )])
     .await;
     let got = transport(&s)
-        .get(&at(&s, "/card"), s.addr, &limits())
+        .get(&at(&s, "/card"), s.addr, CONNECT, &limits())
         .await
         .map(|a| a.status);
     assert_eq!(got, Err(TransportError::TimedOut));
@@ -262,9 +267,11 @@ async fn no_cookie_and_no_credential_is_sent() {
     let mut with_user = at(&s, "/card");
     with_user.set_username("user").unwrap();
     with_user.set_password(Some("secret")).unwrap();
-    t.get(&with_user, s.addr, &limits()).await.unwrap();
+    t.get(&with_user, s.addr, CONNECT, &limits()).await.unwrap();
     // The first answer set a cookie; the second request does not carry it.
-    t.get(&at(&s, "/card"), s.addr, &limits()).await.unwrap();
+    t.get(&at(&s, "/card"), s.addr, CONNECT, &limits())
+        .await
+        .unwrap();
     let requests = s.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
     for request in requests {
@@ -291,10 +298,35 @@ async fn a_plain_http_address_is_never_connected_to() {
     });
     let u = Url::parse(&format!("http://{NAME}:{}/card", addr.port())).unwrap();
     let got = ReqwestTransport::default()
-        .get(&u, addr, &limits())
+        .get(&u, addr, CONNECT, &limits())
         .await
         .map(|a| a.status);
     assert_eq!(got, Err(TransportError::Connection));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(reached.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_address_that_never_finishes_connecting_fails_within_its_share() {
+    // The listener accepts the TCP connection and never answers the TLS handshake.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = silent.accept().await {
+            held.push(tcp);
+        }
+    });
+    let u = Url::parse(&format!("https://{NAME}:{}/card", addr.port())).unwrap();
+    let began = std::time::Instant::now();
+    let got = ReqwestTransport::default()
+        .get(&u, addr, Duration::from_millis(200), &limits())
+        .await
+        .map(|a| a.status);
+    assert_eq!(got, Err(TransportError::Connection));
+    assert!(
+        began.elapsed() < Duration::from_millis(1000),
+        "{:?}",
+        began.elapsed()
+    );
 }
