@@ -5,6 +5,22 @@ the release that carries it.
 
 ## Unreleased
 
+- Stored files (`ikigai_solid::document` and the new `ikigai_solid::file`, build item B2, part
+  2): a `Sink` whose `content-type` is not `text/turtle` or `application/ld+json` keeps the body
+  as a file, at most 256 MiB (`file::MAX_FILE_BYTES`), counted as it is read, with nothing kept
+  past it. The bytes are in the pod's own `content/` directory, named by their BLAKE3 digest; a
+  record in the pod's store, written in the same update as the rest of the document, says which
+  bytes, their type and their length. A file is served only as its own type (`as` may also be
+  `{type}/*` or `*/*`); through `Kernel::issue_body` it is read from disk 64 KiB at a time, with
+  its length and digest, so a door can stream it and answer ranges. Replacing RDF with a file
+  or back, and deleting, leave nothing of the old document; bytes a crash left behind are
+  removed when the pod's store next opens. `ETag`, `if-match`, `if-none-match` and
+  `Documents::last_modified` work as for RDF documents. `document::answer_headers` gives the
+  door `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff` for every stored
+  file (decision 23). **The pod's store moved** from `{root}/{pod}` to `{root}/{pod}/store`
+  (see the pull request's upgrade notes). The `content` input is declared `reads_body`. New
+  sentences are in `ACCESSIBILITY.md`. New dependencies: futures-util, mime, tempfile (already
+  a test dependency).
 - A pod's RDF documents (`ikigai_solid::document`, build item B2, part 1): `Source`, `Sink` and
   `Delete` on `urn:solid:document:pod:{pod}:path:{path}`, one named graph per document and one
   ikigai-store store per pod in `{root}/{pod}`, opened on demand and closed when idle, at most 64

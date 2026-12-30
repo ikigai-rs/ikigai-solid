@@ -95,8 +95,26 @@ DNS and certificate setup are outside the library.
   - `{name} is a container, and containers are not served yet (ledger #5429)`
   - `not acceptable: {type} is not served; a document is served as text/turtle or
     application/ld+json`
-  - `unsupported: a document is written as text/turtle or application/ld+json, not {type}`
-  - `missing: say the body's type, text/turtle or application/ld+json`
+  - `unsupported: a document is written as text/turtle or application/ld+json, not {type}`:
+    still written, but no longer reached, since a body of any other type is a stored file
+  - `missing: say the body's type: text/turtle or application/ld+json for RDF, or the file's
+    own type` (changed with stored files, build item B2 part 2)
+  - `malformed: {type} is not a media type a file can be stored as; say the body's type, for
+    example image/png`
+  - for a stored file, `not acceptable: {type} is not served; {name} is served as {its type}`,
+    pinned by `a_file_is_served_only_as_the_type_it_was_stored_with` in
+    `crates/ikigai-solid/tests/file.rs`
+  - `a file may hold at most 268435456 bytes, and this body has at least {size}; nothing was
+    written`, pinned by `a_body_over_256_mib_is_refused_while_it_is_read_and_nothing_is_kept`
+    and `a_body_known_to_be_too_long_is_refused_before_it_is_read` in
+    `crates/ikigai-solid/tests/file.rs`
+  - `the pod's files could not be read or written; try again later, and tell the operator if it
+    lasts` (`file::CONTENT_FAILED`), pinned by
+    `the_bytes_cannot_be_staged_gives_a_fixed_sentence_without_the_path` in
+    `crates/ikigai-solid/tests/file.rs`; the detail, with the path, goes to the host's log
+  - `a stored file's record in the pod's store is not whole` and `a stored file's digest:
+    {detail}` (not pinned): said only when something other than this mount changed a pod's
+    store
   - `unreadable: the body is not valid RDF: {the parser's detail}` (the start is pinned)
   - `unreadable: the body is not valid JSON: {serde_json's detail}` (the start is pinned), for a
     JSON-LD body that is refused before the parser sees it

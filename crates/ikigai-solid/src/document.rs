@@ -1,18 +1,24 @@
-//! A pod's RDF documents: `Source`, `Sink` and `Delete` on
-//! `urn:solid:document:pod:{pod}:path:{path}` (build item B2, part 1: RDF documents only).
+//! A pod's documents: `Source`, `Sink` and `Delete` on
+//! `urn:solid:document:pod:{pod}:path:{path}` (build item B2: RDF documents in part 1, stored
+//! files in part 2).
 //!
 //! **One store per pod** (the note's decisions 13 and 19). [`Documents`] owns one ikigai-store
-//! [`DurableStore`] per pod as a library value, each in its own directory `{root}/{pod_directory(pod)}` under a
-//! root the operator names. A pod's store is opened when a request for it arrives and closed
+//! [`DurableStore`] per pod as a library value, in `{root}/{pod_directory(pod)}/store` under a
+//! root the operator names, and the pod's files' bytes beside it in `content/` ([`crate::file`]). A pod's store is opened when a request for it arrives and closed
 //! when it has been idle ([`Limits::idle`]), and at most [`Limits::max_open`] are open at once.
 //! A pod the [`NameMap`] does not hold is refused before any directory is made, and the map's
 //! own rules on pod keys (one segment, no `/`, `:`, `.` or `..`) keep every directory under the
 //! root. ikigai-store 0.7.3 leaves an old log behind on each opening (ledger #5439), so a store
 //! stays open across requests rather than being opened for each.
 //!
-//! **One named graph per document**, named by the document's own name. The time of each
+//! **One named graph per RDF document**, named by the document's own name. The time of each
 //! document's last write is kept beside it in the pod store's default graph, which no request
 //! reads or writes, and is what makes a document exist (an empty document has no triples).
+//!
+//! **A body that is not RDF is a stored file**: its bytes go to the pod's content store, and
+//! the default graph records which bytes, their type and their length, in the same store update
+//! as the last write's time. It is served only as the type it was stored with. Replacing a
+//! document of one kind with the other removes everything of the old one.
 //!
 //! **Who may** (the note's "Scopes keyed by the governing region"). A request is checked as the
 //! (region, mode) pairs it needs, each as the exact scope
@@ -37,10 +43,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use ikigai_core::{
-    ActionSpec, ArgRef, ArgSpec, Bindings, Capability, ContentHasher, Description, Endpoint,
-    EndpointSpace, Error, FailureClass, Grammar, Invocation, Iri, ReprType, Representation, Result,
-    Verb,
+    media_type_essence, media_types_agree, ActionSpec, ArgRef, ArgSpec, Bindings, Body, Bytes,
+    Capability, ContentHasher, ContentId, Description, Endpoint, EndpointSpace, Error,
+    FailureClass, Grammar, Invocation, Iri, ReprType, Representation, Result, Verb,
 };
 use ikigai_store::{DurableStore, SharedWriter, StorageError, Store, Transaction};
 use oxrdf::{
@@ -49,6 +56,7 @@ use oxrdf::{
 };
 use oxrdfio::{RdfFormat, RdfParser};
 
+use crate::file::{self, Opened, Staged, MAX_FILE_BYTES, STORED_FILE_HEADERS};
 use crate::NameMap;
 
 /// Every document's name starts with this.
@@ -127,6 +135,13 @@ pub const ARG_IF_NONE_MATCH: &str = "if-none-match";
 /// The predicate, in a pod store's default graph, of each document's last write time in
 /// milliseconds since 1970 (UTC). The default graph is never served.
 const MODIFIED: &str = "urn:solid:term:modified-millis";
+/// The predicate, in the default graph, of a stored file's bytes: the hex digits of their
+/// digest, which name them in the pod's content store. A document with one is a stored file.
+const CONTENT: &str = "urn:solid:term:content-blake3";
+/// The predicate of a stored file's media type, as its writer gave it.
+const MEDIA_TYPE: &str = "urn:solid:term:media-type";
+/// The predicate of a stored file's length in bytes.
+const BYTE_LENGTH: &str = "urn:solid:term:byte-length";
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 
@@ -255,11 +270,30 @@ struct PodStore {
     /// Held so the store is closed only when this is dropped.
     _store: DurableStore,
     writer: SharedWriter,
+    /// The pod's content store, `{pod's directory}/content`.
+    content: PathBuf,
+    /// Held across every change to the content store and the store update that goes with it,
+    /// and while a reader opens a file, so bytes are never removed while a record names them.
+    lock: Mutex<()>,
 }
 
 impl PodStore {
     fn handle(&self) -> &Arc<Store> {
         self.writer.store()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Remove `hex`'s bytes unless a record still names them. Called with the lock held.
+    fn collect(&self, hex: &str) -> Result<()> {
+        if !named(self.handle(), hex)? {
+            file::remove(&self.content, hex);
+        }
+        Ok(())
     }
 }
 
@@ -371,19 +405,38 @@ impl Documents {
                 }
             }
         }
-        let (store, _handle) = DurableStore::open_shared(self.inner.root.join(&directory))
-            .map_err(|error| {
-                // The caller gets a fixed sentence; the detail, with the server's path, goes to
-                // the host's log.
-                tracing::error!(pod, %error, "a pod's store did not open");
-                Error::Unavailable(STORE_DID_NOT_OPEN.to_string())
-            })?;
+        // The caller gets a fixed sentence; the detail, with the server's path, goes to the
+        // host's log.
+        let did_not_open = |error: &dyn std::fmt::Display| {
+            tracing::error!(pod, %error, "a pod's store did not open");
+            Error::Unavailable(STORE_DID_NOT_OPEN.to_string())
+        };
+        let directory = self.inner.root.join(&directory);
+        // A store in the pod's directory itself is one written before stored files, when the
+        // store was the whole directory. Opening a new one beside it would make the pod look
+        // empty, so it is refused until the operator moves it into `store/`.
+        if directory.join("CURRENT").is_file() && !file::store_directory(&directory).exists() {
+            return Err(did_not_open(&format!(
+                "{} holds a store in the layout before stored files; move its files into \
+                 store/ inside it (see the upgrade notes)",
+                directory.display()
+            )));
+        }
+        let content = file::prepare(&directory).map_err(|e| did_not_open(&e))?;
+        let (store, _handle) = DurableStore::open_shared(file::store_directory(&directory))
+            .map_err(|e| did_not_open(&e))?;
         let writer = store
             .shared_writer()
             .ok_or_else(|| Error::Endpoint("the pod's store gave no writer".to_string()))?;
+        // Nothing else uses this pod's files yet: the map's lock is held. What a crash left
+        // behind (a staged body, bytes no record names) goes now.
+        let all_named = named_all(writer.store())?;
+        file::sweep(&content, &all_named).map_err(|e| did_not_open(&e))?;
         let store = Arc::new(PodStore {
             _store: store,
             writer,
+            content,
+            lock: Mutex::new(()),
         });
         open.insert(
             pod.to_string(),
@@ -498,6 +551,103 @@ fn modified(store: &Store, graph: &NamedNode) -> Result<Option<u64>> {
     Ok(None)
 }
 
+/// What a document is, from its record in the default graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    Rdf,
+    File {
+        hex: String,
+        media_type: String,
+        len: u64,
+    },
+}
+
+impl Kind {
+    /// The kind recorded by `quads`, the default-graph quads whose subject is the document;
+    /// `None` when it does not exist. A file's record that is not whole is refused: the pod's
+    /// store was changed by something other than this mount.
+    fn of(
+        quads: impl Iterator<Item = std::result::Result<Quad, StorageError>>,
+    ) -> Result<Option<Self>> {
+        let (mut exists, mut hex, mut media_type, mut len) = (false, None, None, None);
+        for quad in quads {
+            let quad = quad.map_err(storage)?;
+            let Term::Literal(literal) = quad.object else {
+                continue;
+            };
+            match quad.predicate.as_str() {
+                MODIFIED => exists = true,
+                CONTENT => hex = Some(literal.value().to_string()),
+                MEDIA_TYPE => media_type = Some(literal.value().to_string()),
+                BYTE_LENGTH => len = literal.value().parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        if !exists {
+            return Ok(None);
+        }
+        match (hex, media_type, len) {
+            (None, None, None) => Ok(Some(Self::Rdf)),
+            (Some(hex), Some(media_type), Some(len)) if file::is_hex_name(&hex) => {
+                Ok(Some(Self::File {
+                    hex,
+                    media_type,
+                    len,
+                }))
+            }
+            _ => Err(Error::Endpoint(
+                "a stored file's record in the pod's store is not whole".to_string(),
+            )),
+        }
+    }
+}
+
+/// The kind of the document `graph`, read from `store`.
+fn kind(store: &Store, graph: &NamedNode) -> Result<Option<Kind>> {
+    Kind::of(store.quads_for_pattern(
+        Some(graph.as_ref().into()),
+        None,
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    ))
+}
+
+fn hex_literal(hex: &str) -> Literal {
+    Literal::new_simple_literal(hex)
+}
+
+/// Whether a record in `store` names the bytes `hex`.
+fn named(store: &Store, hex: &str) -> Result<bool> {
+    let object = Term::Literal(hex_literal(hex));
+    Ok(store
+        .quads_for_pattern(
+            None,
+            Some(NamedNodeRef::new_unchecked(CONTENT)),
+            Some(object.as_ref()),
+            Some(GraphNameRef::DefaultGraph),
+        )
+        .next()
+        .transpose()
+        .map_err(storage)?
+        .is_some())
+}
+
+/// Every set of bytes a record in `store` names.
+fn named_all(store: &Store) -> Result<std::collections::HashSet<String>> {
+    let mut all = std::collections::HashSet::new();
+    for quad in store.quads_for_pattern(
+        None,
+        Some(NamedNodeRef::new_unchecked(CONTENT)),
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        if let Term::Literal(literal) = quad.map_err(storage)?.object {
+            all.insert(literal.value().to_string());
+        }
+    }
+    Ok(all)
+}
+
 fn storage(error: StorageError) -> Error {
     Error::Unavailable(format!("the pod's store failed: {error}"))
 }
@@ -560,14 +710,59 @@ fn serialize(triples: Vec<Triple>, face: &str) -> Result<Vec<u8>> {
 
 /// The strong `ETag` of `bytes` served as `face`: the rule ikigai-web 0.8.2 uses for every
 /// answer it serves (`"<hex of blake3(canonical type, 0x00, content id)>"`), so the tag a
-/// client was sent is the one a condition is compared with.
+/// client was sent is the one a condition is compared with. A stored file's tag is this rule on
+/// its bytes and the type it was stored with.
 pub fn etag(face: &str, bytes: &[u8]) -> String {
+    etag_of(face, &ContentId::of(bytes))
+}
+
+fn etag_of(face: &str, id: &ContentId) -> String {
     let mut hasher = ContentHasher::new();
     hasher.update(ReprType::new(face).canonical().as_bytes());
     hasher.update(&[0]);
-    hasher.update(ikigai_core::ContentId::of(bytes).as_bytes());
-    let id = hasher.finish().to_string();
-    format!("\"{}\"", id.trim_start_matches("b3:"))
+    hasher.update(id.as_bytes());
+    format!("\"{}\"", file::hex(&hasher.finish()))
+}
+
+/// The headers the door must add to a `Source` answer of this mount served as `media_type`
+/// (the note's decision 23, "Uploaded files cannot act as their reader"). Every stored file
+/// gets [`STORED_FILE_HEADERS`], whatever type its writer claimed: the type is only the
+/// writer's word, so HTML, SVG and XML sent as anything else are covered too. The RDF faces,
+/// which this server writes itself, get none.
+pub fn answer_headers(media_type: &str) -> &'static [(&'static str, &'static str)] {
+    match media_base(media_type).as_str() {
+        TURTLE | JSON_LD => &[],
+        _ => &STORED_FILE_HEADERS,
+    }
+}
+
+/// Whether a stored file of `stored` type may be served for the requested `as`: the same
+/// type, `*/*`, or `{its type}/*`.
+fn serves(stored: &str, requested: &str) -> bool {
+    let requested_base = media_base(requested);
+    let stored_base = media_base(stored);
+    requested_base == "*/*"
+        || requested_base
+            .strip_suffix("/*")
+            .is_some_and(|top| stored_base.split('/').next() == Some(top))
+        || media_types_agree(stored, requested)
+}
+
+/// Check the media type a stored file is written with, by the vetted parser. A wildcard is not
+/// a type a file can be served as.
+fn file_media_type(content_type: &str) -> Result<String> {
+    let refused = || Error::InvalidArgument {
+        name: ARG_CONTENT_TYPE.to_string(),
+        detail: format!(
+            "malformed: {content_type} is not a media type a file can be stored as; say the \
+             body's type, for example image/png"
+        ),
+    };
+    let parsed: mime::Mime = content_type.trim().parse().map_err(|_| refused())?;
+    if parsed.type_() == mime::STAR || parsed.subtype() == mime::STAR {
+        return Err(refused());
+    }
+    Ok(content_type.trim().to_string())
 }
 
 /// Parse a body of `content_type` into the triples of a document at `base`. The size is
@@ -1134,23 +1329,28 @@ fn current_in(
     graph: &NamedNode,
     tags: bool,
 ) -> std::result::Result<Option<Vec<String>>, TxError> {
-    let predicate = NamedNodeRef::new_unchecked(MODIFIED);
     let subject: NamedOrBlankNodeRef<'_> = graph.as_ref().into();
-    let exists = txn
-        .quads_for_pattern(
-            Some(subject),
-            Some(predicate),
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        )
-        .next()
-        .transpose()?
-        .is_some();
-    if !exists {
+    let kind = Kind::of(txn.quads_for_pattern(
+        Some(subject),
+        None,
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    ))
+    .map_err(TxError::Refused)?;
+    let Some(kind) = kind else {
         return Ok(None);
-    }
+    };
     if !tags {
         return Ok(Some(Vec::new()));
+    }
+    if let Kind::File {
+        hex, media_type, ..
+    } = kind
+    {
+        let id = ContentId::parse(&format!("b3:{hex}")).map_err(|e| {
+            TxError::Refused(Error::Endpoint(format!("a stored file's digest: {e}")))
+        })?;
+        return Ok(Some(vec![etag_of(&media_type, &id)]));
     }
     let triples = txn
         .quads_for_pattern(None, None, None, Some(graph.as_ref().into()))
@@ -1164,23 +1364,40 @@ fn current_in(
     Ok(Some(current))
 }
 
-/// Remove the document's triples and its time, inside a transaction.
-fn clear_in(txn: &mut Transaction<'_>, graph: &NamedNode) -> std::result::Result<(), TxError> {
+/// Remove everything of the document, inside a transaction: its triples, its time and a stored
+/// file's record. Returns the bytes the record named, which the caller removes once the update
+/// is written and no other record names them.
+fn clear_in(
+    txn: &mut Transaction<'_>,
+    graph: &NamedNode,
+) -> std::result::Result<Option<String>, TxError> {
     txn.clear_graph(graph.as_ref())?;
-    let predicate = NamedNodeRef::new_unchecked(MODIFIED);
     let subject: NamedOrBlankNodeRef<'_> = graph.as_ref().into();
-    let times: Vec<Quad> = txn
-        .quads_for_pattern(
-            Some(subject),
-            Some(predicate),
-            None,
-            Some(GraphNameRef::DefaultGraph),
-        )
+    let record: Vec<Quad> = txn
+        .quads_for_pattern(Some(subject), None, None, Some(GraphNameRef::DefaultGraph))
         .collect::<std::result::Result<_, _>>()?;
-    for quad in &times {
+    let mut old = None;
+    for quad in &record {
+        if quad.predicate.as_str() == CONTENT {
+            if let Term::Literal(literal) = &quad.object {
+                old = Some(literal.value().to_string());
+            }
+        }
         txn.remove(quad);
     }
-    Ok(())
+    Ok(old)
+}
+
+fn modified_quad(graph: &NamedNode) -> Quad {
+    Quad::new(
+        graph.clone(),
+        NamedNode::new_unchecked(MODIFIED),
+        Literal::new_typed_literal(
+            now_millis().to_string(),
+            NamedNode::new_unchecked(XSD_INTEGER),
+        ),
+        GraphName::DefaultGraph,
+    )
 }
 
 fn now_millis() -> u64 {
@@ -1211,16 +1428,49 @@ impl Grammar for DocumentGrammar {
 struct DocumentEndpoint(Documents);
 
 impl DocumentEndpoint {
-    fn source(&self, inv: &Invocation<'_>, target: &Target) -> Result<Representation> {
-        let face = face(inv.optional_str(ARG_AS)?)?;
+    async fn source(&self, inv: &Invocation<'_>, target: &Target) -> Result<Representation<Body>> {
+        let requested = inv.optional_str(ARG_AS)?;
         let pod = self.0.pod(&target.pod)?;
-        if modified(pod.handle(), &target.graph)?.is_none() {
-            return Err(Error::NotFound(format!("{} does not exist", target.name)));
+        // The file is opened under the lock, so its bytes cannot be removed between reading
+        // the record and opening them; once open, they are served whole.
+        let guard = pod.lock();
+        let kind = kind(pod.handle(), &target.graph)?
+            .ok_or_else(|| Error::NotFound(format!("{} does not exist", target.name)))?;
+        match kind {
+            Kind::Rdf => {
+                drop(guard);
+                let face = face(requested)?;
+                let bytes = serialize(triples_of(pod.handle(), &target.graph)?, face)?;
+                Ok(Representation::new(ReprType::new(face), bytes).into_body())
+            }
+            Kind::File {
+                hex,
+                media_type,
+                len,
+            } => {
+                if let Some(requested) = requested.filter(|r| !serves(&media_type, r)) {
+                    return Err(Error::InvalidArgument {
+                        name: ARG_AS.to_string(),
+                        detail: format!(
+                            "not acceptable: {} is not served; {} is served as {media_type}",
+                            media_type_essence(requested),
+                            target.name
+                        ),
+                    });
+                }
+                let id = ContentId::parse(&format!("b3:{hex}"))
+                    .map_err(|e| Error::Endpoint(format!("a stored file's digest: {e}")))?;
+                let opened = Opened::open(&pod.content, id, len)?;
+                drop(guard);
+                Ok(Representation::from_body(
+                    ReprType::new(media_type),
+                    Body::replay(opened),
+                ))
+            }
         }
-        let bytes = serialize(triples_of(pod.handle(), &target.graph)?, face)?;
-        Ok(Representation::new(ReprType::new(face), bytes))
     }
 
+    /// An RDF body, at most [`MAX_DOCUMENT_BYTES`].
     async fn body(inv: &Invocation<'_>) -> Result<Vec<u8>> {
         let too_large = |seen: usize| Error::OverBudget {
             detail: format!(
@@ -1252,17 +1502,29 @@ impl DocumentEndpoint {
         base: &str,
         conditions: Conditions,
     ) -> Result<Representation> {
+        let content_type = inv.optional_str(ARG_CONTENT_TYPE)?;
+        // A body whose type is not RDF is a stored file. Solid Protocol 0.11.0, section 2.1:
+        // "Server MUST reject PUT, POST, and PATCH requests that contain content but lack the
+        // Content-Type header field, with a status code of 400." A body with no type is read
+        // as RDF, and refused below unless it is empty.
+        if let Some(content_type) = content_type {
+            if !matches!(media_base(content_type).as_str(), TURTLE | JSON_LD) {
+                let media_type = file_media_type(content_type)?;
+                return self.sink_file(inv, target, media_type, conditions).await;
+            }
+        }
         let body = Self::body(inv).await?;
-        // Solid Protocol 0.11.0, section 2.1: "Server MUST reject PUT, POST, and PATCH requests
-        // that contain content but lack the Content-Type header field, with a status code of
-        // 400." A request with no content and no type writes an empty document.
-        let content_type = match inv.optional_str(ARG_CONTENT_TYPE)? {
+        // A request with no content and no type writes an empty document.
+        let content_type = match content_type {
             Some(content_type) => content_type.to_string(),
             None if body.is_empty() => TURTLE.to_string(),
             None => {
                 return Err(Error::InvalidArgument {
                     name: ARG_CONTENT_TYPE.to_string(),
-                    detail: format!("missing: say the body's type, {TURTLE} or {JSON_LD}"),
+                    detail: format!(
+                        "missing: say the body's type: {TURTLE} or {JSON_LD} for RDF, or the \
+                         file's own type"
+                    ),
                 })
             }
         };
@@ -1275,22 +1537,113 @@ impl DocumentEndpoint {
             detail: format!("unsupported: this body cannot be served as {JSON_LD}: {e}"),
         })?;
         let pod = self.0.pod(&target.pod)?;
+        let graph = target.graph.clone();
+        let created = self.write(&pod, inv, target, conditions, None, move |txn| {
+            let graph_name = GraphName::NamedNode(graph.clone());
+            for triple in &triples {
+                txn.insert(&triple.clone().in_graph(graph_name.clone()));
+            }
+        })?;
+        let verb = if created { "created" } else { "replaced" };
+        Ok(ack(format!("{verb} {}", target.name)))
+    }
+
+    /// Store a body that is not RDF as a file of `media_type`. The body goes to the pod's
+    /// `content/incoming/` as it is read, and is refused, with nothing kept, as soon as it
+    /// passes [`MAX_FILE_BYTES`].
+    async fn sink_file(
+        &self,
+        inv: &Invocation<'_>,
+        target: &Target,
+        media_type: String,
+        conditions: Conditions,
+    ) -> Result<Representation> {
+        // A length known before reading (an inline body, a stored one) is checked before the
+        // pod's store is opened; any other is counted as it is read.
+        let body = inv.content_body(ARG_CONTENT).await?;
+        if let Some(len) = body.len_hint().filter(|len| *len > MAX_FILE_BYTES) {
+            return Err(file::too_large(len));
+        }
+        let pod = self.0.pod(&target.pod)?;
+        let mut staged = Staged::new(&pod.content)?;
+        let mut chunks = body.into_stream();
+        while let Some(chunk) = chunks.next().await {
+            staged.push(&chunk?)?;
+        }
+        drop(chunks);
+        let len = staged.len();
+        let guard = pod.lock();
+        let id = staged.keep(&pod.content)?;
+        let hex = file::hex(&id);
+        let graph = target.graph.clone();
+        let record_hex = hex.clone();
+        let written = self.write_locked(&pod, inv, target, conditions, Some(&hex), move |txn| {
+            for (predicate, object) in [
+                (CONTENT, hex_literal(&record_hex)),
+                (MEDIA_TYPE, Literal::new_simple_literal(media_type.clone())),
+                (
+                    BYTE_LENGTH,
+                    Literal::new_typed_literal(
+                        len.to_string(),
+                        NamedNode::new_unchecked(XSD_INTEGER),
+                    ),
+                ),
+            ] {
+                txn.insert(&Quad::new(
+                    graph.clone(),
+                    NamedNode::new_unchecked(predicate),
+                    object,
+                    GraphName::DefaultGraph,
+                ));
+            }
+        });
+        drop(guard);
+        let verb = if written? { "created" } else { "replaced" };
+        Ok(ack(format!("{verb} {}", target.name)))
+    }
+
+    /// [`write_locked`](Self::write_locked), taking the pod's content lock.
+    fn write(
+        &self,
+        pod: &PodStore,
+        inv: &Invocation<'_>,
+        target: &Target,
+        conditions: Conditions,
+        new: Option<&str>,
+        record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
+    ) -> Result<bool> {
+        let _guard = pod.lock();
+        self.write_locked(pod, inv, target, conditions, new, record)
+    }
+
+    /// One store update that replaces or creates the document: the container's Append when
+    /// creating, the conditions, the removal of everything of the old document, `record`'s new
+    /// content and the last write's time. Then the old bytes, or the new ones `new` names when
+    /// the update was refused, are removed unless a record names them. Returns whether the
+    /// document was created. Called with the pod's content lock held.
+    fn write_locked(
+        &self,
+        pod: &PodStore,
+        inv: &Invocation<'_>,
+        target: &Target,
+        conditions: Conditions,
+        new: Option<&str>,
+        record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
+    ) -> Result<bool> {
         let (graph, name, capability) = (
             target.graph.clone(),
             target.name.clone(),
             inv.capability.clone(),
         );
         let container = target.container_region();
-        let check_name = target.name.clone();
-        let check = Target::parse(&check_name)?;
-        let created = pod
-            .writer
-            .write(move |txn| -> std::result::Result<bool, TxError> {
+        let check = Target::parse(&target.name)?;
+        let written = pod.writer.write(
+            move |txn| -> std::result::Result<(bool, Option<String>), TxError> {
                 let current = current_in(txn, &graph, conditions.lists_tags())?;
                 // Creating needs Append on the container as well (WAC 1.0.0: "Creating a new
-                // resource requires acl:Append and/or acl:Write access to the container as well as
-                // acl:Write access to the (new) resource"). Write on the document was checked
-                // before the store was opened.
+                // resource requires acl:Append and/or acl:Write access to the container as
+                // well as acl:Write access to the (new) resource"). Write on the document was
+                // checked before the store was opened.
                 if current.is_none() {
                     check
                         .require(&capability, Mode::Append, &container)
@@ -1299,31 +1652,35 @@ impl DocumentEndpoint {
                 conditions
                     .check(&name, current.as_deref())
                     .map_err(TxError::Refused)?;
-                clear_in(txn, &graph)?;
-                let graph_name = GraphName::NamedNode(graph.clone());
-                for triple in &triples {
-                    txn.insert(&triple.clone().in_graph(graph_name.clone()));
+                let old = clear_in(txn, &graph)?;
+                record(txn);
+                txn.insert(&modified_quad(&graph));
+                Ok((current.is_none(), old))
+            },
+        );
+        match written {
+            Ok((created, old)) => {
+                if let Some(old) = old.filter(|old| Some(old.as_str()) != new) {
+                    pod.collect(&old)?;
                 }
-                txn.insert(&Quad::new(
-                    graph.clone(),
-                    NamedNode::new_unchecked(MODIFIED),
-                    Literal::new_typed_literal(
-                        now_millis().to_string(),
-                        NamedNode::new_unchecked(XSD_INTEGER),
-                    ),
-                    GraphName::DefaultGraph,
-                ));
-                Ok(current.is_none())
-            })?;
-        let verb = if created { "created" } else { "replaced" };
-        Ok(ack(format!("{verb} {}", target.name)))
+                Ok(created)
+            }
+            Err(error) => {
+                if let Some(new) = new {
+                    pod.collect(new)?;
+                }
+                Err(error.into())
+            }
+        }
     }
 
     fn delete(&self, target: &Target, conditions: Conditions) -> Result<Representation> {
         let pod = self.0.pod(&target.pod)?;
         let (graph, name) = (target.graph.clone(), target.name.clone());
-        pod.writer
-            .write(move |txn| -> std::result::Result<(), TxError> {
+        let _guard = pod.lock();
+        let old = pod
+            .writer
+            .write(move |txn| -> std::result::Result<Option<String>, TxError> {
                 let current = current_in(txn, &graph, conditions.lists_tags())?;
                 if current.is_none() {
                     return Err(TxError::Refused(Error::NotFound(format!(
@@ -1335,17 +1692,14 @@ impl DocumentEndpoint {
                     .map_err(TxError::Refused)?;
                 clear_in(txn, &graph)
             })?;
+        if let Some(old) = old {
+            pod.collect(&old)?;
+        }
         Ok(ack(format!("deleted {}", target.name)))
     }
-}
 
-fn ack(text: String) -> Representation {
-    Representation::new(ReprType::new("text/plain;charset=utf-8"), text.into_bytes())
-}
-
-#[async_trait]
-impl Endpoint for DocumentEndpoint {
-    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+    /// Every verb's answer, a stored file's as a body read from disk as it is served.
+    async fn answer(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
         let target = Target::parse(inv.request.target.as_str())?;
         let verb = inv.request.verb;
         // Every check that does not depend on what the pod holds comes first, in this order:
@@ -1390,10 +1744,35 @@ impl Endpoint for DocumentEndpoint {
             });
         }
         match verb {
-            Verb::Source => self.source(inv, &target),
-            Verb::Sink => self.sink(inv, &target, &base, conditions).await,
-            _ => self.delete(&target, conditions),
+            Verb::Source => self.source(inv, &target).await,
+            Verb::Sink => Ok(self
+                .sink(inv, &target, &base, conditions)
+                .await?
+                .into_body()),
+            _ => Ok(self.delete(&target, conditions)?.into_body()),
         }
+    }
+}
+
+fn ack(text: String) -> Representation {
+    Representation::new(ReprType::new("text/plain;charset=utf-8"), text.into_bytes())
+}
+
+#[async_trait]
+impl Endpoint for DocumentEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        // The bytes path: a stored file is read whole, at most MAX_FILE_BYTES. A door reads
+        // through `invoke_body` instead, and holds one chunk at a time.
+        let mut answer = self.answer(inv).await?;
+        let body = std::mem::replace(&mut answer.bytes, Body::Bytes(Bytes::new()));
+        let bytes = body
+            .collect(usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX))
+            .await?;
+        Ok(answer.map_body(|_| bytes.to_vec()))
+    }
+
+    async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
+        self.answer(inv).await
     }
 
     fn name(&self) -> &str {
@@ -1429,13 +1808,15 @@ impl Endpoint for DocumentEndpoint {
                 .optional()
         };
         Description::new("solid-document")
-            .title("A Solid pod's RDF documents")
+            .title("A Solid pod's documents: RDF and stored files")
             .summary(
-                "One named graph per document, one store per pod. Source serves text/turtle (the \
-                 default) or application/ld+json; Sink replaces or creates a document from a \
-                 body in either, at most 16 MiB; Delete removes it. Scopes are \
-                 urn:cap:solid:{mode}:inherited:{container} on the region that governs the \
-                 document; Write includes Append.",
+                "One named graph per RDF document, one store per pod, and a pod's files' bytes \
+                 in a content store of its own. Source serves an RDF document as text/turtle \
+                 (the default) or application/ld+json, and a stored file only as the type it \
+                 was stored with; Sink replaces or creates a document from an RDF body of at \
+                 most 16 MiB or, for any other type, a file of at most 256 MiB; Delete removes \
+                 it. Scopes are urn:cap:solid:{mode}:inherited:{container} on the region that \
+                 governs the document; Write includes Append.",
             )
             .verb(Verb::Source)
             .verb(Verb::Sink)
@@ -1450,9 +1831,11 @@ impl Endpoint for DocumentEndpoint {
                     .input(path())
                     .input(
                         ArgSpec::new(ARG_AS)
-                            .summary("the face: text/turtle (the default) or application/ld+json")
+                            .summary(
+                                "the face: text/turtle (the default) or application/ld+json for \
+                                 an RDF document; a stored file is served only as its own type",
+                            )
                             .class(XSD_STRING)
-                            .one_of([TURTLE, JSON_LD])
                             .optional(),
                     )
                     .output(TURTLE)
@@ -1472,13 +1855,19 @@ impl Endpoint for DocumentEndpoint {
                     .input(
                         ArgSpec::new(ARG_CONTENT)
                             .summary(
-                                "the document, text/turtle or application/ld+json, at most 16 MiB",
+                                "the document: text/turtle or application/ld+json, at most \
+                                 16 MiB, or a file of any other type, at most 256 MiB",
                             )
-                            .class(XSD_STRING),
+                            .class(XSD_STRING)
+                            // A file is read as it arrives, never collected whole by the kernel.
+                            .reads_body(),
                     )
                     .input(
                         ArgSpec::new(ARG_CONTENT_TYPE)
-                            .summary("the body's media type")
+                            .summary(
+                                "the body's media type: an RDF type is parsed, any other is \
+                                 stored as a file and served only as that type",
+                            )
                             .class(XSD_STRING)
                             .optional(),
                     )
