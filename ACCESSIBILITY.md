@@ -162,6 +162,29 @@ DNS and certificate setup are outside the library.
   The endpoint's description (its title and summaries) is help a client may show. The
   sentences name a document by its `urn:solid:` name. The door will put the address in its place.
 
+- **The pod-in-your-own-space demonstration** (`crates/ikigai-solid/tests/demo.rs`, ledger
+  #5448). Test code only, served by no host; listed because it is the first text meant for a
+  person's page. Every sentence is pinned in that file, by
+  `the_demonstrations_sentences_are_plain_words` unless another test is named:
+  - the page: the shared course text, a blank line, then the panel;
+  - the panel, one item per line: `Your pod`, `Profile: {the profile}`, `Course notes: {the
+    notes}` (pinned by `a_change_to_a_course_file_reaches_the_page_without_a_reload`);
+  - for a visitor: `Sign in to see your own pod beside the course.` (pinned by
+    `no_answer_from_one_pod_is_served_to_the_other_cached_or_not`);
+  - for a pod that is gone: `Your pod did not answer, so nothing from it is shown. Try again
+    later.` and, for a direct read, `unavailable: the pod {pod} did not answer` (pinned by
+    `a_pod_taken_away_shows_no_old_content_and_leaves_none_cached`);
+  - `{name} needs read access, which this request does not have`, the same words whether the
+    file exists or not (pinned by `another_pods_owner_is_refused_without_learning_what_exists`
+    and `an_agent_reads_course_and_is_refused_the_diary_and_cannot_widen`);
+  - `not found: {name} does not exist`, also for a path that would leave the pod's folder;
+  - `{name} holds more than 65536 bytes, which this demonstration does not read`;
+  - a visitor's request for a personal name gets the kernel's own `no endpoint resolved for
+    {name}`, the same as for a name that never existed (pinned by
+    `each_person_reads_their_own_profile_by_one_name_and_a_visitor_finds_nothing`).
+  A pod's file reaches the page as plain text with every control character except the line break
+  replaced by U+FFFD, so it cannot carry a terminal control sequence.
+
 Still to come, each listed here with its form and its test when it arrives:
 
 - the sentences that refuse (an access rule it will not store, a sign-in it does not accept, a
@@ -240,6 +263,7 @@ output people read.
 - 2026-12-30: the document mount's answers and refusals (build item B2, part 1).
 - 2026-12-30: two refusals of the document mount's third round: a JSON-LD body that is not valid
   JSON, and declarations that could hold more than 64 MiB.
+- 2026-12-31: the pod-in-your-own-space demonstration's page, panel and refusals (ledger #5448).
 
 ## References
 
