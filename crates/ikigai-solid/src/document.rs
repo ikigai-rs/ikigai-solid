@@ -2874,6 +2874,17 @@ impl DocumentEndpoint {
     }
 }
 
+/// Every refusal of a `Sink` or a `Delete` happens before its store update commits, or is
+/// that update's own refusal, so it wrote nothing: the kernel is told, and keeps what it cached
+/// on the name (the folders review, ledger #5436). Without it, anyone refused a write on a
+/// folder would end that folder's cached answer, and the next read would scan the pod again.
+fn wrote_nothing_if_refused<T>(inv: &Invocation<'_>, answer: Result<T>) -> Result<T> {
+    if answer.is_err() {
+        inv.nothing_written();
+    }
+    answer
+}
+
 fn ack(text: String) -> Representation {
     Representation::new(ReprType::new("text/plain;charset=utf-8"), text.into_bytes())
 }
@@ -2883,7 +2894,7 @@ impl Endpoint for DocumentEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         // The bytes path: a stored file is read whole, at most MAX_FILE_BYTES. A door reads
         // through `invoke_body` instead, and holds one chunk at a time.
-        let mut answer = self.answer(inv).await?;
+        let mut answer = wrote_nothing_if_refused(inv, self.answer(inv).await)?;
         let body = std::mem::replace(&mut answer.bytes, Body::Bytes(Bytes::new()));
         let bytes = body
             .collect(usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX))
@@ -2892,7 +2903,7 @@ impl Endpoint for DocumentEndpoint {
     }
 
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
-        self.answer(inv).await
+        wrote_nothing_if_refused(inv, self.answer(inv).await)
     }
 
     fn name(&self) -> &str {
@@ -3073,14 +3084,14 @@ impl ContainmentEndpoint {
 impl Endpoint for ContainmentEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         // A list is built in memory, so its body is already whole.
-        let mut answer = self.answer(inv).await?;
+        let mut answer = wrote_nothing_if_refused(inv, self.answer(inv).await)?;
         let body = std::mem::replace(&mut answer.bytes, Body::Bytes(Bytes::new()));
         let bytes = body.collect(usize::MAX).await?;
         Ok(answer.map_body(|_| bytes.to_vec()))
     }
 
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
-        self.answer(inv).await
+        wrote_nothing_if_refused(inv, self.answer(inv).await)
     }
 
     fn name(&self) -> &str {
@@ -3245,7 +3256,7 @@ impl AdditionEndpoint {
 #[async_trait]
 impl Endpoint for AdditionEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
-        self.answer(inv).await
+        wrote_nothing_if_refused(inv, self.answer(inv).await)
     }
 
     fn name(&self) -> &str {
