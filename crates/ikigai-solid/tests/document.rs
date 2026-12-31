@@ -288,25 +288,6 @@ async fn other_faces_and_body_types_are_refused() {
 }
 
 #[tokio::test]
-async fn a_container_is_refused_naming_its_item() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_, kernel) = mount(dir.path());
-    let owner = Capability::root();
-    for path in ["", "notes/"] {
-        let name = doc("alice", path);
-        let refused = put(&kernel, &owner, &name, TURTLE, CARD, &[])
-            .await
-            .unwrap_err();
-        assert!(
-            refused.to_string().contains(&format!(
-                "unsupported: {name} is a container, and containers are not served yet (ledger #5429)"
-            )),
-            "{refused}"
-        );
-    }
-}
-
-#[tokio::test]
 async fn a_pod_the_operator_did_not_configure_is_refused_and_gets_no_directory() {
     let dir = tempfile::tempdir().unwrap();
     let (documents, kernel) = mount(dir.path());
@@ -558,13 +539,40 @@ async fn context_chain_child() {
     let (_, kernel) = mount(dir.path());
     let owner = Capability::root();
     let name = doc("alice", "chain");
-    // The longest chain the bound lets through is parsed without overflowing.
+    // The longest chain ikigai-rdf's check lets through is parsed without overflowing, and one
+    // term more is refused before the parse.
+    let depth = ikigai_rdf::MAX_JSON_LD_CONTEXT_DEPTH;
+    put(&kernel, &owner, &name, JSON_LD, &context_chain(depth), &[])
+        .await
+        .unwrap();
+    let refused = put(
+        &kernel,
+        &owner,
+        &name,
+        JSON_LD,
+        &context_chain(depth + 1),
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&refused, Error::InvalidArgument { name, detail }
+            if name == "content"
+                && detail.starts_with("this JSON-LD has a context whose terms lead to one \
+                                       another more than 64 deep")),
+        "{refused}"
+    );
+    // As many terms as our own bound allows, none leading to another, are read.
+    let independent = (0..MAX_CONTEXT_TERMS)
+        .map(|i| format!("\"t{i}\":\"urn:x:{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
     put(
         &kernel,
         &owner,
         &name,
         JSON_LD,
-        &context_chain(MAX_CONTEXT_TERMS),
+        &format!("{{\"@context\":{{{independent}}},\"@id\":\"#it\",\"t0\":\"v\"}}"),
         &[],
     )
     .await
@@ -1013,12 +1021,35 @@ fn the_space_passes_ikigai_conformance() {
                 .arg("content-type", "image/png"),
         )
         .fixture(at(Verb::Source, "photo"))
+        // A folder (build item B3, part 1): the pod's root always exists. Read as a folder,
+        // and as its list.
+        .fixture(at(Verb::Source, ""))
+        .fixture(
+            Fixture::new("solid-containment", Verb::Source)
+                .binding("pod", "alice")
+                .binding("path", ""),
+        )
         .body_space(documents.space())
+        // The terms of the W3C Linked Data Platform vocabulary a folder uses, as
+        // http://www.w3.org/ns/ldp defines them; the namespace belongs to the W3C.
+        .vocabulary(LDP_TERMS)
         .live("solid-document")
         .run_blocking(&kernel);
     println!("{report}");
     report.assert_clean();
 }
+
+/// The excerpt of the W3C Linked Data Platform vocabulary (<http://www.w3.org/ns/ldp>) whose
+/// terms a folder is served with.
+const LDP_TERMS: &str = "@prefix ldp: <http://www.w3.org/ns/ldp#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+ldp:Resource a rdfs:Class .
+ldp:Container a rdfs:Class ; rdfs:subClassOf ldp:RDFSource .
+ldp:BasicContainer a rdfs:Class ; rdfs:subClassOf ldp:Container .
+ldp:RDFSource a rdfs:Class ; rdfs:subClassOf ldp:Resource .
+ldp:contains a rdf:Property ; rdfs:domain ldp:Container ; rdfs:range ldp:Resource .
+";
 
 /// Every sentence the mount answers with, exactly, as `ACCESSIBILITY.md` lists them.
 #[tokio::test]
@@ -1134,12 +1165,6 @@ async fn document_sentences_are_plain_words() {
                 .await,
             ),
             format!("conflict: {name} matches the If-None-Match condition; nothing was written"),
-        ),
-        (
-            said(put(&kernel, &owner, &doc("alice", "box/"), TURTLE, CARD, &[]).await),
-            "unsupported: urn:solid:document:pod:alice:path:box/ is a container, and containers \
-             are not served yet (ledger #5429)"
-                .to_string(),
         ),
         (
             // A read scope, on another pod: the kernel passes the family, the mount refuses.

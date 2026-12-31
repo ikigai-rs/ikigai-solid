@@ -1,6 +1,7 @@
-//! A pod's documents: `Source`, `Sink` and `Delete` on
+//! A pod's documents and folders: `Source`, `Sink` and `Delete` on
 //! `urn:solid:document:pod:{pod}:path:{path}` (build item B2: RDF documents in part 1, stored
-//! files in part 2).
+//! files in part 2; build item B3, part 1: folders), and `Source` on a folder's list of members,
+//! `urn:solid:containment:pod:{pod}:path:{path}`.
 //!
 //! **One store per pod** (the note's decisions 13 and 19). [`Documents`] owns one ikigai-store
 //! [`DurableStore`] per pod as a library value, in `{root}/{pod_directory(pod)}/store` under a
@@ -20,6 +21,14 @@
 //! as the last write's time. It is served only as the type it was stored with. Replacing a
 //! document of one kind with the other removes everything of the old one.
 //!
+//! **A folder** (a "container" in the Solid documents) is a name whose path is empty (the pod's
+//! root) or ends in `/`. Its own triples are stored as an RDF document's are, and are all that
+//! is stored of it (the note's "A container is a composition"). Its list of members is worked
+//! out from the names in the store when it is read, and is never stored or written. Writing a
+//! document creates the folders above it that are missing, in the same store update. The list's
+//! golden thread is its own name; a write that creates or deletes a member cuts it through the
+//! hook a host gives [`Documents::on_cut`], since an endpoint cannot cut a thread itself.
+//!
 //! **Who may** (the note's "Scopes keyed by the governing region"). A request is checked as the
 //! (region, mode) pairs it needs, each as the exact scope
 //! `urn:cap:solid:{mode}:inherited:{container}` or `urn:cap:solid:{mode}:own:{resource}`. Until
@@ -28,10 +37,11 @@
 //!
 //! | Verb | Needs |
 //! |---|---|
-//! | `Source` | Read on the document |
+//! | `Source` | Read on the document or folder |
+//! | `Source` on a folder's list | Read on the folder |
 //! | `Sink`, replacing | Write on the document |
-//! | `Sink`, creating | Append on its container and Write on the document |
-//! | `Delete` | Write on the document and Write on its container |
+//! | `Sink`, creating | Append on the nearest folder that exists, Append on each missing folder above the document, and Write on the document |
+//! | `Delete` | Write on the document and Write on its folder |
 //! | `Sink` or `Delete` with `If-Match` or `If-None-Match` listing tags | Read on the document as well |
 //!
 //! Every check that does not depend on the document's existence runs before the store is
@@ -49,7 +59,7 @@ use ikigai_core::{
     Capability, ContentHasher, ContentId, Description, Endpoint, EndpointSpace, Error,
     FailureClass, Grammar, Invocation, Iri, ReprType, Representation, Result, Verb,
 };
-use ikigai_store::{DurableStore, SharedWriter, StorageError, Store, Transaction};
+use ikigai_store::{DurableStore, QuadIter, SharedWriter, StorageError, Store, Transaction};
 use oxrdf::{
     GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad, Term,
     Triple,
@@ -62,6 +72,23 @@ use crate::NameMap;
 /// Every document's name starts with this.
 pub const DOCUMENT_PREFIX: &str = "urn:solid:document:pod:";
 
+/// Every folder's list of members is named with this, then `{pod}:path:{the folder's path}`.
+pub const CONTAINMENT_PREFIX: &str = "urn:solid:containment:pod:";
+
+/// The name of the list of members of the folder named `folder`, a document name whose path is
+/// empty or ends in `/`; `None` for any other name.
+pub fn containment_name(folder: &str) -> Option<String> {
+    let rest = folder.strip_prefix(DOCUMENT_PREFIX)?;
+    let (_, path) = rest.split_once(":path:")?;
+    (path.is_empty() || path.ends_with('/')).then(|| format!("{CONTAINMENT_PREFIX}{rest}"))
+}
+
+const LDP_CONTAINS: &str = "http://www.w3.org/ns/ldp#contains";
+const LDP_CONTAINER: &str = "http://www.w3.org/ns/ldp#Container";
+const LDP_BASIC_CONTAINER: &str = "http://www.w3.org/ns/ldp#BasicContainer";
+const LDP_RESOURCE: &str = "http://www.w3.org/ns/ldp#Resource";
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
 /// The most bytes one document's body may hold: 16 MiB, the note's per-document bound for an
 /// RDF document (section 5, "Quotas"). Checked before the body is parsed.
 pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
@@ -70,19 +97,7 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 << 20;
 /// Checked before the parse, while serde_json reads the body: each key of a context counts
 /// every time it is written, so a repeated `@context`, a repeated term and a repeated member
 /// that holds a context all count, and `"\u0040context"` is `@context`. A body serde_json
-/// cannot read is refused there and never reaches the parser, which reads as it goes and would
-/// expand a context before it reached a later error.
-///
-/// oxjsonld expands a term whose IRI starts with another term by expanding that term first, one
-/// recursion per link, so `{"t0":"t1:x","t1":"t2:x",…}` (two levels deep, which the nesting
-/// bound passes) recurses once per term, and an overflow aborts the process. A chain cannot be
-/// longer than the count of terms, so bounding the count bounds the chain.
-///
-/// Measured 2026-12-30 in a debug build (`tests/measure_context_stack.rs`): on the
-/// [`ikigai_jsonld::JSON_LD_STACK`] thread (32 MiB), the longest chain that survives is 3,243
-/// terms, about 10.3 KiB of stack per term. 768 leaves more than four times that room
-/// (768 × 4 = 3,072 < 3,243). Deferred: ikigai-jsonld bounds this at 64 for its own endpoints,
-/// in a check that is not public; use that check once it is published.
+/// cannot read is refused there and never reaches the parser.
 pub const MAX_CONTEXT_TERMS: usize = 768;
 
 /// The most memory a parsed body may take, as the bytes of its terms plus
@@ -318,11 +333,16 @@ struct Slot {
     used: Instant,
 }
 
+/// What a host gives [`Documents::on_cut`]: called with each golden thread a write changed
+/// besides the kernel's own (a folder's list of members).
+type Cut = Box<dyn Fn(&str) + Send + Sync>;
+
 struct Inner {
     map: NameMap,
     root: PathBuf,
     limits: Limits,
     open: Mutex<HashMap<String, Slot>>,
+    cut: std::sync::OnceLock<Cut>,
 }
 
 /// The document mount: a pod's RDF documents, one store per pod. `Clone` shares the stores.
@@ -363,13 +383,38 @@ impl Documents {
                 root,
                 limits,
                 open: Mutex::new(HashMap::new()),
+                cut: std::sync::OnceLock::new(),
             }),
         })
     }
 
-    /// The space a host mounts: every name under [`DOCUMENT_PREFIX`].
+    /// The space a host mounts: every name under [`DOCUMENT_PREFIX`] and
+    /// [`CONTAINMENT_PREFIX`].
     pub fn space(&self) -> EndpointSpace {
-        EndpointSpace::new().bind(DocumentGrammar, DocumentEndpoint(self.clone()))
+        EndpointSpace::new()
+            .bind(DocumentGrammar, DocumentEndpoint(self.clone()))
+            .bind(ContainmentGrammar, ContainmentEndpoint(self.clone()))
+    }
+
+    /// Give the mount the host's way to cut a golden thread, usually
+    /// `move |thread| kernel.cut(thread)` through a weak reference to the kernel. A write that
+    /// creates or deletes a member of a folder calls it with the folder's list's name once the
+    /// store update is written. Set once; a second call is ignored and returns `false`.
+    ///
+    /// Until it is set, a folder and its list are answered uncached, since nothing could tell
+    /// the kernel's cache that a list changed.
+    pub fn on_cut(&self, cut: impl Fn(&str) + Send + Sync + 'static) -> bool {
+        self.inner.cut.set(Box::new(cut)).is_ok()
+    }
+
+    fn cut(&self, thread: &str) {
+        if let Some(cut) = self.inner.cut.get() {
+            cut(thread);
+        }
+    }
+
+    fn caches(&self) -> bool {
+        self.inner.cut.get().is_some()
     }
 
     /// How many pod stores are open now.
@@ -448,6 +493,8 @@ impl Documents {
         // behind (a staged body, bytes no record names) goes now.
         let all_named = named_all(writer.store())?;
         file::sweep(&content, &all_named).map_err(|e| did_not_open(&e))?;
+        // A pod written before folders holds documents and no folders: add them now.
+        add_missing_folders(&writer, pod)?;
         let store = Arc::new(PodStore {
             _store: store,
             writer,
@@ -477,27 +524,48 @@ impl Documents {
     /// The canonical `https` address of `target`, which also checks that the map holds its pod
     /// and that its path is one the map would give out. Refused before any store is opened.
     fn known(&self, target: &Target) -> Result<String> {
-        self.inner.map.url(&target.name).ok_or_else(|| {
-            Error::NotFound(format!(
-                "{} names no document this server serves",
-                target.name
-            ))
-        })
+        self.inner
+            .map
+            .url(target.graph.as_str())
+            .ok_or_else(|| target.not_served())
     }
 }
 
-/// A request's target, split into its pod and path.
+/// A request's target, split into its pod and path. For a folder's list, `name` is the list's
+/// and `graph` the folder's own.
 struct Target {
     name: String,
     pod: String,
     path: String,
     graph: NamedNode,
+    /// Whether `name` is a folder's list of members.
+    list: bool,
 }
 
 impl Target {
     fn parse(name: &str) -> Result<Self> {
-        let not_a_name = || Error::NotFound(format!("{name} names no document this server serves"));
-        let rest = name.strip_prefix(DOCUMENT_PREFIX).ok_or_else(not_a_name)?;
+        Self::parse_as(name, DOCUMENT_PREFIX)
+    }
+
+    /// A folder's list's name, `urn:solid:containment:pod:{pod}:path:{path}`.
+    fn parse_list(name: &str) -> Result<Self> {
+        let target = Self::parse_as(name, CONTAINMENT_PREFIX)?;
+        if !target.is_container() {
+            return Err(target.not_served());
+        }
+        Ok(target)
+    }
+
+    fn parse_as(name: &str, prefix: &str) -> Result<Self> {
+        let list = prefix == CONTAINMENT_PREFIX;
+        let not_a_name = || {
+            Error::NotFound(if list {
+                format!("{name} names no folder this server serves")
+            } else {
+                format!("{name} names no document this server serves")
+            })
+        };
+        let rest = name.strip_prefix(prefix).ok_or_else(not_a_name)?;
         let (pod, path) = rest.split_once(":path:").ok_or_else(not_a_name)?;
         if pod.is_empty() {
             return Err(not_a_name());
@@ -506,7 +574,16 @@ impl Target {
             name: name.to_string(),
             pod: pod.to_string(),
             path: path.to_string(),
-            graph: NamedNode::new(name).map_err(|_| not_a_name())?,
+            graph: NamedNode::new(format!("{DOCUMENT_PREFIX}{rest}")).map_err(|_| not_a_name())?,
+            list,
+        })
+    }
+
+    fn not_served(&self) -> Error {
+        Error::NotFound(if self.list {
+            format!("{} names no folder this server serves", self.name)
+        } else {
+            format!("{} names no document this server serves", self.name)
         })
     }
 
@@ -514,22 +591,30 @@ impl Target {
         self.path.is_empty() || self.path.ends_with('/')
     }
 
+    fn is_root(&self) -> bool {
+        self.path.is_empty()
+    }
+
     fn region(&self) -> Region {
-        governing_region(&self.pod, &self.name)
+        governing_region(&self.pod, self.graph.as_str())
     }
 
     /// The container the document is a member of.
     fn container(&self) -> String {
-        let trimmed = self.path.trim_end_matches('/');
-        let parent = match trimmed.rfind('/') {
-            Some(i) => &trimmed[..=i],
-            None => "",
-        };
-        format!("{DOCUMENT_PREFIX}{}:path:{parent}", self.pod)
+        format!(
+            "{DOCUMENT_PREFIX}{}:path:{}",
+            self.pod,
+            parent_path(&self.path)
+        )
     }
 
     fn container_region(&self) -> Region {
         governing_region(&self.pod, &self.container())
+    }
+
+    /// The name of a document or folder of the same pod at `path`.
+    fn sibling(&self, path: &str) -> String {
+        format!("{DOCUMENT_PREFIX}{}:path:{path}", self.pod)
     }
 
     /// Refuse unless `capability` grants `mode` on `region`. The words name the request's own
@@ -674,6 +759,255 @@ fn triples_of(store: &Store, graph: &NamedNode) -> Result<Vec<Triple>> {
         .quads_for_pattern(None, None, None, Some(graph.as_ref().into()))
         .map(|quad| quad.map(Triple::from).map_err(storage))
         .collect()
+}
+
+/// The path of the folder `path` is a direct member of. The root's is the root itself.
+fn parent_path(path: &str) -> &str {
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    match trimmed.rfind('/') {
+        Some(i) => &trimmed[..=i],
+        None => "",
+    }
+}
+
+/// The paths of the folders above `path`, from the pod's root down to the one it is a direct
+/// member of; none above the root.
+fn folders_above(path: &str) -> Vec<&str> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    let mut folders = vec![""];
+    for (i, byte) in trimmed.bytes().enumerate() {
+        if byte == b'/' {
+            folders.push(&trimmed[..=i]);
+        }
+    }
+    folders
+}
+
+/// The same path with its final slash added or taken away; none for the root.
+fn twin_path(path: &str) -> Option<String> {
+    match path.strip_suffix('/') {
+        _ if path.is_empty() => None,
+        Some(document) => Some(document.to_string()),
+        None => Some(format!("{path}/")),
+    }
+}
+
+/// Whether `rest`, a path after a folder's own, names a direct member of it: one segment, or
+/// one segment and a slash.
+fn is_direct(rest: &str) -> bool {
+    match rest.find('/') {
+        None => !rest.is_empty(),
+        Some(i) => i > 0 && i + 1 == rest.len(),
+    }
+}
+
+/// What reads a pod's store: the store itself, or a transaction on it.
+trait Reads {
+    fn quads(
+        &self,
+        subject: Option<NamedOrBlankNodeRef<'_>>,
+        predicate: Option<NamedNodeRef<'_>>,
+        graph: Option<GraphNameRef<'_>>,
+    ) -> QuadIter<'_>;
+}
+
+impl Reads for Store {
+    fn quads(
+        &self,
+        subject: Option<NamedOrBlankNodeRef<'_>>,
+        predicate: Option<NamedNodeRef<'_>>,
+        graph: Option<GraphNameRef<'_>>,
+    ) -> QuadIter<'_> {
+        self.quads_for_pattern(subject, predicate, None, graph)
+    }
+}
+
+impl Reads for Transaction<'_> {
+    fn quads(
+        &self,
+        subject: Option<NamedOrBlankNodeRef<'_>>,
+        predicate: Option<NamedNodeRef<'_>>,
+        graph: Option<GraphNameRef<'_>>,
+    ) -> QuadIter<'_> {
+        self.quads_for_pattern(subject, predicate, None, graph)
+    }
+}
+
+/// Whether the document or folder `name` exists: whether it has a last write's time.
+fn exists_in(reads: &impl Reads, name: &str) -> std::result::Result<bool, StorageError> {
+    let subject = NamedNodeRef::new_unchecked(name);
+    Ok(reads
+        .quads(
+            Some(subject.into()),
+            Some(NamedNodeRef::new_unchecked(MODIFIED)),
+            Some(GraphNameRef::DefaultGraph),
+        )
+        .next()
+        .transpose()?
+        .is_some())
+}
+
+/// The paths of the direct members of the folder at `folder` in `pod`, sorted, worked out from
+/// the names in the store: every name with a last write's time is read once. With `first`,
+/// the scan stops at the first member found.
+fn members_in(
+    reads: &impl Reads,
+    pod: &str,
+    folder: &str,
+    first: bool,
+) -> std::result::Result<Vec<String>, StorageError> {
+    let prefix = format!("{DOCUMENT_PREFIX}{pod}:path:{folder}");
+    let mut found = Vec::new();
+    for quad in reads.quads(
+        None,
+        Some(NamedNodeRef::new_unchecked(MODIFIED)),
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        let quad = quad?;
+        let oxrdf::NamedOrBlankNode::NamedNode(subject) = &quad.subject else {
+            continue;
+        };
+        if let Some(rest) = subject.as_str().strip_prefix(&prefix) {
+            if is_direct(rest) {
+                found.push(format!("{folder}{rest}"));
+                if first {
+                    break;
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// A folder as it is served: where it is, so its list can be worked out and written.
+#[derive(Clone)]
+struct FolderView {
+    /// The folder's `https` address, which its own triples were read against.
+    base: String,
+    pod: String,
+    path: String,
+}
+
+impl FolderView {
+    /// One `ldp:contains` triple per direct member.
+    fn contains(&self, reads: &impl Reads) -> std::result::Result<Vec<Triple>, StorageError> {
+        let folder = NamedNode::new_unchecked(self.base.clone());
+        let contains = NamedNode::new_unchecked(LDP_CONTAINS);
+        Ok(members_in(reads, &self.pod, &self.path, false)?
+            .into_iter()
+            .map(|member| {
+                let address = format!("{}{}", self.base, &member[self.path.len()..]);
+                Triple::new(
+                    folder.clone(),
+                    contains.clone(),
+                    NamedNode::new_unchecked(address),
+                )
+            })
+            .collect())
+    }
+
+    /// The folder's own triples joined with its list and the types the Protocol asks for.
+    fn served(
+        &self,
+        reads: &impl Reads,
+        own: Vec<Triple>,
+    ) -> std::result::Result<Vec<Triple>, StorageError> {
+        let folder = NamedNode::new_unchecked(self.base.clone());
+        let mut triples = own;
+        for kind in [LDP_CONTAINER, LDP_BASIC_CONTAINER, LDP_RESOURCE] {
+            let typed = Triple::new(
+                folder.clone(),
+                NamedNode::new_unchecked(RDF_TYPE),
+                NamedNode::new_unchecked(kind),
+            );
+            if !triples.contains(&typed) {
+                triples.push(typed);
+            }
+        }
+        triples.extend(self.contains(reads)?);
+        Ok(triples)
+    }
+}
+
+/// Add every folder a pod's documents are in and the store does not hold, and the pod's root,
+/// in one store update. A pod written before folders holds documents and no folders; any other
+/// pod holds them all, and nothing is written.
+fn add_missing_folders(writer: &SharedWriter, pod: &str) -> Result<usize> {
+    let prefix = format!("{DOCUMENT_PREFIX}{pod}:path:");
+    let mut held = std::collections::HashSet::new();
+    for quad in writer.store().quads(
+        None,
+        Some(NamedNodeRef::new_unchecked(MODIFIED)),
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        let quad = quad.map_err(storage)?;
+        if let oxrdf::NamedOrBlankNode::NamedNode(subject) = &quad.subject {
+            if let Some(path) = subject.as_str().strip_prefix(&prefix) {
+                held.insert(path.to_string());
+            }
+        }
+    }
+    let mut missing = std::collections::BTreeSet::new();
+    if !held.contains("") {
+        missing.insert(String::new());
+    }
+    for path in &held {
+        for folder in folders_above(path) {
+            if !held.contains(folder) {
+                missing.insert(folder.to_string());
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let names: Vec<NamedNode> = missing
+        .iter()
+        .map(|path| NamedNode::new_unchecked(format!("{prefix}{path}")))
+        .collect();
+    let count = names.len();
+    writer.write(move |txn| -> std::result::Result<(), TxError> {
+        insert_folders(txn, &names);
+        Ok(())
+    })?;
+    tracing::info!(
+        pod,
+        count,
+        "added the folders a pod written before folders did not hold"
+    );
+    Ok(count)
+}
+
+/// Make each of `folders` exist, empty, as of now.
+fn insert_folders(txn: &mut Transaction<'_>, folders: &[NamedNode]) {
+    for folder in folders {
+        txn.insert(&modified_quad(folder));
+    }
+}
+
+/// Set the last write's time of the existing folder `folder` to now: its list changed.
+fn touch_in(txn: &mut Transaction<'_>, folder: &NamedNode) -> std::result::Result<(), TxError> {
+    let subject: NamedOrBlankNodeRef<'_> = folder.as_ref().into();
+    let old: Vec<Quad> = txn
+        .quads_for_pattern(
+            Some(subject),
+            Some(NamedNodeRef::new_unchecked(MODIFIED)),
+            None,
+            Some(GraphNameRef::DefaultGraph),
+        )
+        .collect::<std::result::Result<_, _>>()?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    for quad in &old {
+        txn.remove(quad);
+    }
+    txn.insert(&modified_quad(folder));
+    Ok(())
 }
 
 /// The faces this mount serves, by `as`.
@@ -827,6 +1161,9 @@ fn parse(body: &[u8], content_type: &str, base: &str) -> Result<Vec<Triple>> {
     }
     ikigai_jsonld::check_json_nesting(body, ARG_CONTENT)?;
     let declared = check_context_terms(body)?;
+    // ikigai-rdf's check: the nesting again, and how long a chain of context terms may be
+    // (`ikigai_rdf::MAX_JSON_LD_CONTEXT_DEPTH`).
+    ikigai_rdf::check_json_nesting(body, ARG_CONTENT)?;
     check_declared_bytes(declared, base)?;
     // JSON-LD's expansion recurses once per nested object, so it runs on a thread with the
     // stack ikigai-jsonld sizes for its bound. No document loader is given to the parser, so
@@ -1368,6 +1705,7 @@ fn current_in(
     txn: &Transaction<'_>,
     graph: &NamedNode,
     tags: bool,
+    folder: Option<&FolderView>,
 ) -> std::result::Result<Option<Vec<String>>, TxError> {
     let subject: NamedOrBlankNodeRef<'_> = graph.as_ref().into();
     let kind = Kind::of(txn.quads_for_pattern(
@@ -1392,10 +1730,13 @@ fn current_in(
         })?;
         return Ok(Some(vec![etag_of(&media_type, &id)]));
     }
-    let triples = txn
+    let mut triples = txn
         .quads_for_pattern(None, None, None, Some(graph.as_ref().into()))
         .map(|quad| quad.map(Triple::from))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if let Some(folder) = folder {
+        triples = folder.served(txn, triples)?;
+    }
     let mut current = Vec::new();
     for face in [TURTLE, JSON_LD] {
         let bytes = serialize(triples.clone(), face).map_err(TxError::Refused)?;
@@ -1468,44 +1809,76 @@ impl Grammar for DocumentGrammar {
 struct DocumentEndpoint(Documents);
 
 impl DocumentEndpoint {
-    async fn source(&self, inv: &Invocation<'_>, target: &Target) -> Result<Representation<Body>> {
+    async fn source(
+        &self,
+        inv: &Invocation<'_>,
+        target: &Target,
+        folder: Option<&FolderView>,
+    ) -> Result<Representation<Body>> {
         let requested = inv.optional_str(ARG_AS)?;
         let pod = self.0.pod(&target.pod)?;
         // No lock is taken at first: a write holds it for as long as its update takes, and a
         // reader waiting for it would hold a thread every other pod needs. A document that
         // changed under the read (an RDF document found empty, a file's bytes gone) is read
         // again under the lock, where neither can happen.
-        match self.read(&pod, target, requested)? {
+        match self.read(&pod, target, requested, folder)? {
             Some(answer) => Ok(answer),
             None => {
                 let _guard = pod.lock();
-                self.read(&pod, target, requested)?
+                self.read(&pod, target, requested, folder)?
                     .ok_or_else(|| file::failed("a file could not be read", "its bytes are gone"))
             }
         }
     }
 
-    /// The document as it is now; `None` when it may have changed while it was read.
+    /// The document as it is now; `None` when it may have changed while it was read. A folder
+    /// is its own triples joined with its list, and a list is the list alone.
     fn read(
         &self,
         pod: &PodStore,
         target: &Target,
         requested: Option<&str>,
+        folder: Option<&FolderView>,
     ) -> Result<Option<Representation<Body>>> {
         let found = kind(pod.handle(), &target.graph)?
             .ok_or_else(|| Error::NotFound(format!("{} does not exist", target.name)))?;
         match found {
             Kind::Rdf => {
                 let face = face(requested)?;
-                let triples = triples_of(pod.handle(), &target.graph)?;
+                let triples = if target.list {
+                    Vec::new()
+                } else {
+                    triples_of(pod.handle(), &target.graph)?
+                };
                 // One read of a graph is one state of it, so only an empty one is in doubt.
                 if triples.is_empty() && kind(pod.handle(), &target.graph)? != Some(Kind::Rdf) {
                     return Ok(None);
                 }
-                let bytes = serialize(triples, face)?;
-                Ok(Some(
-                    Representation::new(ReprType::new(face), bytes).into_body(),
-                ))
+                let Some(folder) = folder else {
+                    let bytes = serialize(triples, face)?;
+                    return Ok(Some(
+                        Representation::new(ReprType::new(face), bytes).into_body(),
+                    ));
+                };
+                let triples = if target.list {
+                    folder.contains(pod.handle().as_ref())
+                } else {
+                    folder.served(pod.handle().as_ref(), triples)
+                }
+                .map_err(storage)?;
+                let list =
+                    containment_name(target.graph.as_str()).expect("a folder's name has a list");
+                let mut answer =
+                    Representation::new(ReprType::new(face), serialize(triples, face)?)
+                        .depends_on(list.as_str());
+                if !target.list {
+                    answer = answer.depends_on(target.graph.as_str());
+                }
+                // Cached only when a write can cut the list's thread.
+                if self.0.caches() {
+                    answer = answer.cacheable();
+                }
+                Ok(Some(answer.into_body()))
             }
             Kind::File {
                 hex,
@@ -1571,6 +1944,11 @@ impl DocumentEndpoint {
         conditions: Conditions,
     ) -> Result<Representation> {
         let content_type = inv.optional_str(ARG_CONTENT_TYPE)?;
+        let folder = target.is_container().then(|| FolderView {
+            base: base.to_string(),
+            pod: target.pod.clone(),
+            path: target.path.clone(),
+        });
         // A body whose type is not RDF is a stored file. Solid Protocol 0.11.0, section 2.1:
         // "Server MUST reject PUT, POST, and PATCH requests that contain content but lack the
         // Content-Type header field, with a status code of 400." A body with no type is read
@@ -1579,6 +1957,16 @@ impl DocumentEndpoint {
             let media = media_base(content_type);
             if OTHER_RDF.contains(&media.as_str()) {
                 return Err(unsupported_rdf(&media));
+            }
+            if !matches!(media.as_str(), TURTLE | JSON_LD) && folder.is_some() {
+                return Err(Error::InvalidArgument {
+                    name: ARG_CONTENT_TYPE.to_string(),
+                    detail: format!(
+                        "unsupported: {} is a folder, and a folder holds RDF only: send \
+                         {TURTLE} or {JSON_LD}, not {media}",
+                        target.name
+                    ),
+                });
             }
             if !matches!(media.as_str(), TURTLE | JSON_LD) {
                 let media_type = file_media_type(content_type)?;
@@ -1601,6 +1989,21 @@ impl DocumentEndpoint {
             }
         };
         let triples = parse(&body, &content_type, base)?;
+        // Solid Protocol 0.11.0, section 5.3: "Servers MUST NOT allow HTTP PUT or PATCH on a
+        // container to update its containment triples; if the server receives such a request,
+        // it MUST respond with a 409 status code."
+        if folder.is_some()
+            && triples.iter().any(|triple| {
+                triple.predicate.as_str() == LDP_CONTAINS
+                    && matches!(&triple.subject, oxrdf::NamedOrBlankNode::NamedNode(s) if s.as_str() == base)
+            })
+        {
+            return Err(Error::Conflict(format!(
+                "{} is a folder, and the server lists its members: a body may not say \
+                 ldp:contains about it; nothing was written",
+                target.name
+            )));
+        }
         // A stored document has both faces: build the JSON-LD one before the write, and refuse
         // a body it cannot be built from (an `rdf:JSON` literal that is not JSON, say). The
         // Turtle face is built from any triples.
@@ -1610,7 +2013,7 @@ impl DocumentEndpoint {
         })?;
         let pod = self.0.pod(&target.pod)?;
         let graph = target.graph.clone();
-        let created = self.write(&pod, inv, target, conditions, None, move |txn| {
+        let created = self.write(&pod, inv, target, conditions, folder, None, move |txn| {
             let graph_name = GraphName::NamedNode(graph.clone());
             for triple in &triples {
                 txn.insert(&triple.clone().in_graph(graph_name.clone()));
@@ -1649,56 +2052,71 @@ impl DocumentEndpoint {
         let hex = file::hex(&id);
         let graph = target.graph.clone();
         let record_hex = hex.clone();
-        let written = self.write_locked(&pod, inv, target, conditions, Some(&hex), move |txn| {
-            for (predicate, object) in [
-                (CONTENT, hex_literal(&record_hex)),
-                (MEDIA_TYPE, Literal::new_simple_literal(media_type.clone())),
-                (
-                    BYTE_LENGTH,
-                    Literal::new_typed_literal(
-                        len.to_string(),
-                        NamedNode::new_unchecked(XSD_INTEGER),
+        let written = self.write_locked(
+            &pod,
+            inv,
+            target,
+            conditions,
+            None,
+            Some(&hex),
+            move |txn| {
+                for (predicate, object) in [
+                    (CONTENT, hex_literal(&record_hex)),
+                    (MEDIA_TYPE, Literal::new_simple_literal(media_type.clone())),
+                    (
+                        BYTE_LENGTH,
+                        Literal::new_typed_literal(
+                            len.to_string(),
+                            NamedNode::new_unchecked(XSD_INTEGER),
+                        ),
                     ),
-                ),
-            ] {
-                txn.insert(&Quad::new(
-                    graph.clone(),
-                    NamedNode::new_unchecked(predicate),
-                    object,
-                    GraphName::DefaultGraph,
-                ));
-            }
-        });
+                ] {
+                    txn.insert(&Quad::new(
+                        graph.clone(),
+                        NamedNode::new_unchecked(predicate),
+                        object,
+                        GraphName::DefaultGraph,
+                    ));
+                }
+            },
+        );
         drop(guard);
         let verb = if written? { "created" } else { "replaced" };
         Ok(ack(format!("{verb} {}", target.name)))
     }
 
     /// [`write_locked`](Self::write_locked), taking the pod's content lock.
+    #[allow(clippy::too_many_arguments)]
     fn write(
         &self,
         pod: &PodStore,
         inv: &Invocation<'_>,
         target: &Target,
         conditions: Conditions,
+        folder: Option<FolderView>,
         new: Option<&str>,
         record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
     ) -> Result<bool> {
         let _guard = pod.lock();
-        self.write_locked(pod, inv, target, conditions, new, record)
+        self.write_locked(pod, inv, target, conditions, folder, new, record)
     }
 
-    /// One store update that replaces or creates the document: the container's Append when
-    /// creating, the conditions, the removal of everything of the old document, `record`'s new
-    /// content and the last write's time. Then the old bytes, or the new ones `new` names when
-    /// the update was refused, are removed unless a record names them. Returns whether the
-    /// document was created. Called with the pod's content lock held.
+    /// One store update that replaces or creates the document: when creating, Append on the
+    /// nearest folder that exists and on each missing one, the folders that are missing, and
+    /// the refusal of a name whose twin with or without a final slash exists or that is under
+    /// a document; the conditions; the removal of everything of the old document, `record`'s
+    /// new content and the last write's time. Then the old bytes, or the new ones `new` names
+    /// when the update was refused, are removed unless a record names them, and the lists that
+    /// changed are cut. Returns whether the document was created. Called with the pod's content
+    /// lock held.
+    #[allow(clippy::too_many_arguments)]
     fn write_locked(
         &self,
         pod: &PodStore,
         inv: &Invocation<'_>,
         target: &Target,
         conditions: Conditions,
+        folder: Option<FolderView>,
         new: Option<&str>,
         record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
     ) -> Result<bool> {
@@ -1707,19 +2125,76 @@ impl DocumentEndpoint {
             target.name.clone(),
             inv.capability.clone(),
         );
-        let container = target.container_region();
+        // The folders above the document, from the root down, each with its region and the
+        // document that would have its name without the slash.
+        let above: Vec<(NamedNode, Region, Option<String>)> = folders_above(&target.path)
+            .into_iter()
+            .map(|path| {
+                let folder = target.sibling(path);
+                let region = governing_region(&target.pod, &folder);
+                let document = twin_path(path).map(|twin| target.sibling(&twin));
+                (NamedNode::new_unchecked(folder), region, document)
+            })
+            .collect();
+        let twin = twin_path(&target.path).map(|twin| target.sibling(&twin));
         let check = Target::parse(&target.name)?;
         let written = pod.writer.write(
-            move |txn| -> std::result::Result<(bool, Option<String>), TxError> {
-                let current = current_in(txn, &graph, conditions.lists_tags())?;
-                // Creating needs Append on the container as well (WAC 1.0.0: "Creating a new
-                // resource requires acl:Append and/or acl:Write access to the container as
-                // well as acl:Write access to the (new) resource"). Write on the document was
-                // checked before the store was opened.
-                if current.is_none() {
-                    check
-                        .require(&capability, Mode::Append, &container)
-                        .map_err(TxError::Refused)?;
+            move |txn| -> std::result::Result<(bool, Option<String>, Vec<String>), TxError> {
+                let current = current_in(txn, &graph, conditions.lists_tags(), folder.as_ref())?;
+                let creating = current.is_none();
+                let mut changed = Vec::new();
+                let mut missing = Vec::new();
+                if creating {
+                    // Creating needs Append on the container as well (WAC 1.0.0: "Creating a
+                    // new resource requires acl:Append and/or acl:Write access to the container
+                    // as well as acl:Write access to the (new) resource"), and each missing
+                    // folder is a resource created as a member (the note's "The verbs and the
+                    // modes they need"). Write on the document was checked before the store
+                    // was opened.
+                    let mut nearest = None;
+                    for (folder, region, _) in above.iter().rev() {
+                        if exists_in(txn, folder.as_str())? {
+                            nearest = Some((folder, region));
+                            break;
+                        }
+                        missing.push(folder.clone());
+                    }
+                    for (folder, region, _) in above.iter().rev() {
+                        if nearest.is_some_and(|(nearest, _)| nearest == folder)
+                            || missing.contains(folder)
+                        {
+                            check
+                                .require(&capability, Mode::Append, region)
+                                .map_err(TxError::Refused)?;
+                        }
+                    }
+                    // Solid Protocol 0.11.0, section 3.1: "If two URIs differ only in the
+                    // trailing slash, and the server has associated a resource with one of
+                    // them, then the other URI MUST NOT correspond to another resource."
+                    if let Some(twin) = &twin {
+                        if exists_in(txn, twin)? {
+                            return Err(TxError::Refused(Error::Conflict(format!(
+                                "{name} cannot be created, because {twin} exists, and a name \
+                                 with and without a final slash is one name; nothing was \
+                                 written"
+                            ))));
+                        }
+                    }
+                    for (_, _, document) in &above {
+                        if let Some(document) = document {
+                            if exists_in(txn, document)? {
+                                return Err(TxError::Refused(Error::Conflict(format!(
+                                    "{name} cannot be created, because {document} is a \
+                                     document, and a document cannot have members; nothing \
+                                     was written"
+                                ))));
+                            }
+                        }
+                    }
+                    if let Some((nearest, _)) = nearest {
+                        changed.push(nearest.as_str().to_string());
+                    }
+                    changed.extend(missing.iter().map(|folder| folder.as_str().to_string()));
                 }
                 conditions
                     .check(&name, current.as_deref())
@@ -1727,13 +2202,23 @@ impl DocumentEndpoint {
                 let old = clear_in(txn, &graph)?;
                 record(txn);
                 txn.insert(&modified_quad(&graph));
-                Ok((current.is_none(), old))
+                if let Some(nearest) = changed.first() {
+                    touch_in(txn, &NamedNode::new_unchecked(nearest.clone()))?;
+                }
+                insert_folders(txn, &missing);
+                Ok((creating, old, changed))
             },
         );
         match written {
-            Ok((created, old)) => {
+            Ok((created, old, changed)) => {
                 if let Some(old) = old.filter(|old| Some(old.as_str()) != new) {
                     pod.collect(&old);
+                }
+                for folder in &changed {
+                    self.cut_list(folder);
+                }
+                if created && target.is_container() {
+                    self.cut_list(target.graph.as_str());
                 }
                 Ok(created)
             }
@@ -1746,26 +2231,57 @@ impl DocumentEndpoint {
         }
     }
 
-    fn delete(&self, target: &Target, conditions: Conditions) -> Result<Representation> {
+    /// Cut the golden thread of the list of the folder named `folder`.
+    fn cut_list(&self, folder: &str) {
+        if let Some(list) = containment_name(folder) {
+            self.0.cut(&list);
+        }
+    }
+
+    fn delete(
+        &self,
+        target: &Target,
+        conditions: Conditions,
+        folder: Option<FolderView>,
+    ) -> Result<Representation> {
         let pod = self.0.pod(&target.pod)?;
         let (graph, name) = (target.graph.clone(), target.name.clone());
+        let parent = NamedNode::new_unchecked(target.container());
         let _guard = pod.lock();
         let old = pod
             .writer
             .write(move |txn| -> std::result::Result<Option<String>, TxError> {
-                let current = current_in(txn, &graph, conditions.lists_tags())?;
+                let current = current_in(txn, &graph, conditions.lists_tags(), folder.as_ref())?;
                 if current.is_none() {
                     return Err(TxError::Refused(Error::NotFound(format!(
                         "{name} does not exist"
                     ))));
                 }
+                // Solid Protocol 0.11.0, section 5.4: "When a DELETE request targets a
+                // container, the server MUST delete the container if it contains no resources.
+                // If the container contains resources, the server MUST respond with the 409
+                // status code and response body describing the error."
+                if let Some(folder) = &folder {
+                    if !members_in(txn, &folder.pod, &folder.path, true)?.is_empty() {
+                        return Err(TxError::Refused(Error::Conflict(format!(
+                            "{name} is a folder that still has members; delete them first; \
+                             nothing was deleted"
+                        ))));
+                    }
+                }
                 conditions
                     .check(&name, current.as_deref())
                     .map_err(TxError::Refused)?;
-                clear_in(txn, &graph)
+                let old = clear_in(txn, &graph)?;
+                touch_in(txn, &parent)?;
+                Ok(old)
             })?;
         if let Some(old) = old {
             pod.collect(&old);
+        }
+        self.cut_list(&target.container());
+        if target.is_container() {
+            self.cut_list(target.graph.as_str());
         }
         Ok(ack(format!("deleted {}", target.name)))
     }
@@ -1806,22 +2322,30 @@ impl DocumentEndpoint {
             target.require(inv.capability, Mode::Read, &region)?;
         }
         let base = self.0.known(&target)?;
-        if target.is_container() {
+        // Solid Protocol 0.11.0, section 5.4: "When a DELETE request targets storage's root
+        // container or its associated ACL resource, the server MUST respond with the 405 status
+        // code."
+        if verb == Verb::Delete && target.is_root() {
             return Err(Error::Unsupported {
                 verb: Some(verb),
                 detail: format!(
-                    "{} is a container, and containers are not served yet (ledger #5429)",
+                    "{} is the pod's root folder, which cannot be deleted",
                     target.name
                 ),
             });
         }
+        let folder = target.is_container().then(|| FolderView {
+            base: base.clone(),
+            pod: target.pod.clone(),
+            path: target.path.clone(),
+        });
         match verb {
-            Verb::Source => self.source(inv, &target).await,
+            Verb::Source => self.source(inv, &target, folder.as_ref()).await,
             Verb::Sink => Ok(self
                 .sink(inv, &target, &base, conditions)
                 .await?
                 .into_body()),
-            _ => Ok(self.delete(&target, conditions)?.into_body()),
+            _ => Ok(self.delete(&target, conditions, folder)?.into_body()),
         }
     }
 }
@@ -1887,7 +2411,9 @@ impl Endpoint for DocumentEndpoint {
                  (the default) or application/ld+json, and a stored file only as the type it \
                  was stored with; Sink replaces or creates a document from an RDF body of at \
                  most 16 MiB or, for any other type, a file of at most 256 MiB; Delete removes \
-                 it. Scopes are urn:cap:solid:{mode}:inherited:{container} on the region that \
+                 it. A path that is empty or ends in / is a folder: Source joins its own \
+                 triples with its members, Sink replaces its own triples (RDF only), and Delete \
+                 refuses one with members and the pod's root. Scopes are urn:cap:solid:{mode}:inherited:{container} on the region that \
                  governs the document; Write includes Append.",
             )
             .verb(Verb::Source)
@@ -1967,6 +2493,120 @@ impl Endpoint for DocumentEndpoint {
     }
 }
 
+/// Matches every name under [`CONTAINMENT_PREFIX`].
+struct ContainmentGrammar;
+
+impl Grammar for ContainmentGrammar {
+    fn match_iri(&self, iri: &Iri) -> Option<Bindings> {
+        let rest = iri.as_str().strip_prefix(CONTAINMENT_PREFIX)?;
+        let (pod, path) = rest.split_once(":path:")?;
+        let mut bindings = Bindings::new();
+        bindings.insert("pod", pod);
+        bindings.insert("path", path);
+        Some(bindings)
+    }
+
+    fn pattern(&self) -> String {
+        format!("{CONTAINMENT_PREFIX}{{pod}}:path:{{path}}")
+    }
+}
+
+/// A folder's list of members: a view worked out from the names in the pod's store, never
+/// stored and never written. Reading it needs Read on the folder.
+struct ContainmentEndpoint(Documents);
+
+impl ContainmentEndpoint {
+    async fn answer(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
+        let target = Target::parse_list(inv.request.target.as_str())?;
+        let verb = inv.request.verb;
+        // Read on the folder first, for every verb, so a refusal never says whether it exists.
+        target.require(inv.capability, Mode::Read, &target.region())?;
+        if verb != Verb::Source {
+            return Err(Error::Unsupported {
+                verb: Some(verb),
+                detail: format!(
+                    "{} is the list of a folder's members, which the server works out from the \
+                     names in the pod; it cannot be written",
+                    target.name
+                ),
+            });
+        }
+        let base = self.0.known(&target)?;
+        let folder = FolderView {
+            base,
+            pod: target.pod.clone(),
+            path: target.path.clone(),
+        };
+        DocumentEndpoint(self.0.clone())
+            .source(inv, &target, Some(&folder))
+            .await
+    }
+}
+
+#[async_trait]
+impl Endpoint for ContainmentEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        // A list is built in memory, so its body is already whole.
+        let mut answer = self.answer(inv).await?;
+        let body = std::mem::replace(&mut answer.bytes, Body::Bytes(Bytes::new()));
+        let bytes = body.collect(usize::MAX).await?;
+        Ok(answer.map_body(|_| bytes.to_vec()))
+    }
+
+    async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
+        self.answer(inv).await
+    }
+
+    fn name(&self) -> &str {
+        "solid-containment"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("solid-containment")
+            .title("The members of a Solid pod's folder")
+            .summary(
+                "One ldp:contains triple per direct member of a folder, worked out from the \
+                 names in the pod when it is read; never stored and never written. Source \
+                 serves it as text/turtle (the default) or application/ld+json, and needs \
+                 urn:cap:solid:read on the region that governs the folder.",
+            )
+            .verb(Verb::Source)
+            .output(TURTLE)
+            .output(JSON_LD)
+            .action(
+                ActionSpec::new(Verb::Source)
+                    .summary("list a folder's members")
+                    .requires("urn:cap:solid:read:*")
+                    .input(
+                        ArgSpec::new("pod")
+                            .summary("the pod's key")
+                            .class(XSD_STRING)
+                            .binding(),
+                    )
+                    .input(
+                        ArgSpec::new("path")
+                            .summary(
+                                "the folder's path in the pod, empty for the root or ending in \
+                                 /, percent-encoding kept",
+                            )
+                            .class(XSD_STRING)
+                            .binding(),
+                    )
+                    .input(
+                        ArgSpec::new(ARG_AS)
+                            .summary("the face: text/turtle (the default) or application/ld+json")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .output(TURTLE)
+                    .output(JSON_LD)
+                    .fails(FailureClass::Denied)
+                    .fails(FailureClass::Permanent)
+                    .fails(FailureClass::Transient),
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2021,8 +2661,17 @@ mod tests {
         }
         let pod = documents.pod("alice").unwrap();
         let _write_in_progress = pod.lock();
-        for (path, ..) in bodies {
-            let (kernel, get) = (kernel.clone(), request(Verb::Source, path));
+        // The two documents, the root folder, and its list.
+        let names = ["card", "cat.png", ""]
+            .map(|path| format!("urn:solid:document:pod:alice:path:{path}"))
+            .into_iter()
+            .chain([format!("{CONTAINMENT_PREFIX}alice:path:")]);
+        for name in names {
+            let path = name.clone();
+            let (kernel, get) = (
+                kernel.clone(),
+                ikigai_core::Request::new(Verb::Source, Iri::parse(name).unwrap()),
+            );
             let (done, read) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let _ = done.send(wait(kernel.issue(get, &Capability::root())).is_ok());
