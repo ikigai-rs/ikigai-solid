@@ -2,8 +2,9 @@
 //! document's access list with it (build item B3, part 2).
 //!
 //! The Solid documents quoted here: Solid Protocol, Version 0.11.0 (2024-05-12,
-//! <https://solidproject.org/TR/2024/protocol-20240512>), and Web Access Control, Version 1.0.0
-//! (2024-05-12, <https://solidproject.org/TR/2024/wac-20240512>).
+//! <https://solidproject.org/TR/2024/protocol-20240512>), one rule 0.11.0 removed from Version
+//! 0.10.0 (2022-12-31, <https://solidproject.org/TR/2022/protocol-20221231>), and Web Access
+//! Control, Version 1.0.0 (2024-05-12, <https://solidproject.org/TR/2024/wac-20240512>).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -133,9 +134,9 @@ fn listed(kernel_answer: &Representation) -> String {
 
 #[tokio::test]
 async fn an_addition_gets_a_name_the_server_chooses() {
-    // Solid Protocol 0.11.0, section 5.3: "Servers MUST allow creating new resources with a
-    // POST request to URI path ending /. Servers MUST create a resource with URI path ending
-    // /{id} in container /."
+    // Solid Protocol 0.11.0, section 5.3: "Servers MUST allow creation of new resources by a
+    // POST request to a URI path ending with /. Servers MUST create resources with URI paths
+    // ending with /{id} in container /."
     let dir = tempfile::tempdir().unwrap();
     let (_, kernel, cuts) = wired(dir.path(), Limits::default());
     put(&kernel, &doc("alice", "notes/"), "").await.unwrap();
@@ -294,9 +295,9 @@ async fn a_slug_is_a_hint_used_only_when_safe_and_free() {
 
 #[tokio::test]
 async fn an_addition_with_a_container_type_makes_a_folder() {
-    // Solid Protocol 0.11.0, section 5.3: "Servers MUST create a container with URI path
+    // Solid Protocol 0.10.0, section 5.3: "Servers MUST create a container with URI path
     // ending /{id}/ in container / for requests including the HTTP Link header with rel="type"
-    // targeting a valid LDP container type."
+    // targeting a valid LDP container type." Version 0.11.0 removed the rule.
     let dir = tempfile::tempdir().unwrap();
     let (_, kernel, _) = wired(dir.path(), Limits::default());
     let owner = alice_all();
@@ -637,4 +638,151 @@ async fn addition_sentences_are_plain_words() {
             add_to("alice", "")
         )
     );
+}
+
+/// Answers whether a name is there, and is cached: what any resource built on it does.
+struct IsThere(String);
+
+#[async_trait::async_trait]
+impl ikigai_core::Endpoint for IsThere {
+    async fn invoke(&self, inv: &ikigai_core::Invocation<'_>) -> Result<Representation, Error> {
+        let there = match inv.source(&Iri::parse(self.0.clone()).unwrap()).await {
+            Ok(_) => "yes",
+            Err(Error::NotFound(_)) => "no",
+            Err(other) => return Err(other),
+        };
+        let plain = ikigai_core::ReprType::new("text/plain");
+        Ok(Representation::new(plain, there.as_bytes().to_vec()).cacheable())
+    }
+
+    fn name(&self) -> &str {
+        "is-there"
+    }
+}
+
+/// The kernel cuts the name a `Sink` was sent to, which is the folder's addition name, so the
+/// mount cuts the new document's: an answer cached on its absence follows.
+#[tokio::test]
+async fn what_hangs_on_the_new_names_absence_follows() {
+    for (kind, made) in [("Resource", "notes/x"), ("BasicContainer", "notes/x/")] {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = Documents::new(map(), dir.path()).unwrap();
+        let space = documents.space().bind(
+            ikigai_core::Exact::new("urn:x:is-there"),
+            IsThere(doc("alice", made)),
+        );
+        let kernel = Arc::new(Kernel::new(Arc::new(space)));
+        let weak = Arc::downgrade(&kernel);
+        documents.on_cut(move |thread| {
+            if let Some(kernel) = weak.upgrade() {
+                kernel.cut(thread);
+            }
+        });
+        put(&kernel, &doc("alice", "notes/"), "").await.unwrap();
+        assert_eq!(text(&get(&kernel, "urn:x:is-there").await.unwrap()), "no");
+        let hints = [(ARG_SLUG, "x"), (ARG_TYPE, &format!("{LDP}{kind}"))];
+        let folder = add_to("alice", "notes/");
+        let answer = post(&kernel, &alice_all(), &folder, &hints, "").await;
+        assert_eq!(created(&answer.unwrap()), doc("alice", made));
+        assert_eq!(text(&get(&kernel, "urn:x:is-there").await.unwrap()), "yes");
+    }
+}
+
+/// A body that waits, once it has begun, until the test lets it go.
+struct Slow(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl ikigai_core::Endpoint for Slow {
+    async fn invoke(&self, _: &ikigai_core::Invocation<'_>) -> Result<Representation, Error> {
+        Err(Error::Endpoint("read as a body only".to_string()))
+    }
+
+    async fn invoke_body(
+        &self,
+        _: &ikigai_core::Invocation<'_>,
+    ) -> Result<Representation<ikigai_core::Body>, Error> {
+        let (begun, go) = (Arc::clone(&self.0), Arc::clone(&self.1));
+        let whole = futures_util::stream::once(async move {
+            begun.notify_one();
+            go.notified().await;
+            Ok(ikigai_core::Bytes::from_static(b"<> <urn:x:p> \"slow\" ."))
+        });
+        Ok(Representation::from_body(
+            ikigai_core::ReprType::new("application/octet-stream"),
+            ikigai_core::Body::once(Box::pin(whole)),
+        ))
+    }
+}
+
+/// A `Slug` is a hint to the end: when another write takes its name while this body arrives,
+/// with or without the final slash, the document gets the server's own name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slug_taken_while_the_body_arrives_gives_the_servers_name() {
+    for (media, other) in [(TURTLE, "in/x"), (TURTLE, "in/x/"), ("image/png", "in/x")] {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = Documents::new(map(), dir.path()).unwrap();
+        let (begun, go) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
+        let slow = Slow(Arc::clone(&begun), Arc::clone(&go));
+        let space = documents
+            .space()
+            .bind(ikigai_core::Exact::new("urn:x:slow"), slow);
+        let kernel = Arc::new(Kernel::new(Arc::new(space)));
+        put(&kernel, &doc("alice", "in/"), "").await.unwrap();
+        let add = Request::new(Verb::Sink, Iri::parse(add_to("alice", "in/")).unwrap()).with_arg(
+            "content",
+            ArgRef::Reference(Iri::parse("urn:x:slow").unwrap()),
+        );
+        let add = arg(arg(add, "content-type", media), ARG_SLUG, "x");
+        let adding = Arc::clone(&kernel);
+        let adding = tokio::spawn(async move { adding.issue(add, &alice_all()).await });
+        begun.notified().await;
+        put(&kernel, &doc("alice", other), CARD).await.unwrap();
+        go.notify_one();
+        let name = created(&adding.await.unwrap().unwrap());
+        let id = name.strip_prefix(&doc("alice", "in/")).unwrap();
+        assert!(is_minted(id), "{media} beside {other}: {name}");
+        let body = text(&get(&kernel, &name).await.unwrap());
+        assert!(body.contains("slow"), "{body}");
+        if media == TURTLE {
+            // Its relative addresses are read against the name it was given.
+            assert!(body.contains(id), "{body}");
+        }
+        let kept = text(&get(&kernel, &doc("alice", other)).await.unwrap());
+        assert!(kept.contains("Alice"), "{kept}");
+    }
+}
+
+/// The folder must exist when the document is written, not only when the body begins: one
+/// deleted meanwhile is not made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_deleted_while_the_body_arrives_is_not_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let documents = Documents::new(map(), dir.path()).unwrap();
+    let (begun, go) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
+    let slow = Slow(Arc::clone(&begun), Arc::clone(&go));
+    let space = documents
+        .space()
+        .bind(ikigai_core::Exact::new("urn:x:slow"), slow);
+    let kernel = Arc::new(Kernel::new(Arc::new(space)));
+    let folder = doc("alice", "in/");
+    put(&kernel, &folder, "").await.unwrap();
+    let add = Request::new(Verb::Sink, Iri::parse(add_to("alice", "in/")).unwrap()).with_arg(
+        "content",
+        ArgRef::Reference(Iri::parse("urn:x:slow").unwrap()),
+    );
+    let add = arg(add, "content-type", TURTLE);
+    let adding = Arc::clone(&kernel);
+    let adding = tokio::spawn(async move { adding.issue(add, &alice_all()).await });
+    begun.notified().await;
+    let delete = Request::new(Verb::Delete, Iri::parse(folder.clone()).unwrap());
+    kernel.issue(delete, &alice_all()).await.unwrap();
+    go.notify_one();
+    assert_eq!(
+        adding.await.unwrap().unwrap_err().to_string(),
+        format!("not found: {folder} does not exist; nothing was added")
+    );
+    assert!(matches!(
+        get(&kernel, &folder).await,
+        Err(Error::NotFound(_))
+    ));
 }

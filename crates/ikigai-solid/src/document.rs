@@ -454,7 +454,8 @@ impl Documents {
     /// Give the mount the host's way to cut a golden thread, usually
     /// `move |thread| kernel.cut(thread)` through a weak reference to the kernel. A write that
     /// creates or deletes a member of a folder calls it with the folder's list's name once the
-    /// store update is written, and with the name of each folder the write made on the way.
+    /// store update is written, and with the name of each folder the write made on the way. An
+    /// addition also gives the new document's name, and a delete [`acl_thread`].
     /// It is called after the pod's lock is released, before the write is answered.
     ///
     /// Call it once for **every** kernel that mounts [`space`](Self::space), a rebuilt one
@@ -1084,6 +1085,17 @@ fn touch_in(txn: &mut Transaction<'_>, folder: &NamedNode) -> std::result::Resul
     Ok(())
 }
 
+/// Whether `target`'s name exists, with or without its final slash.
+fn taken(store: &Store, target: &Target) -> Result<bool> {
+    if exists_in(store, target.graph.as_str()).map_err(storage)? {
+        return Ok(true);
+    }
+    match twin_path(&target.path) {
+        Some(twin) => exists_in(store, &target.sibling(&twin)).map_err(storage),
+        None => Ok(false),
+    }
+}
+
 /// What a caller is told when the folder an addition names does not exist.
 fn folder_missing(folder: &str) -> Error {
     Error::NotFound(format!("{folder} does not exist; nothing was added"))
@@ -1626,12 +1638,14 @@ fn term_bytes(quad: &Quad) -> usize {
 }
 
 /// A write condition, as `If-Match` or `If-None-Match` carries it.
+#[derive(Clone)]
 enum Condition {
     Any,
     Tags(Vec<EntityTag>),
 }
 
 /// One entity tag of a list: whether it is weak, and its opaque part with its quotes.
+#[derive(Clone)]
 struct EntityTag {
     weak: bool,
     opaque: String,
@@ -1727,6 +1741,7 @@ impl Condition {
     }
 }
 
+#[derive(Clone)]
 struct Conditions {
     if_match: Option<Condition>,
     if_none_match: Option<Condition>,
@@ -2055,19 +2070,17 @@ impl DocumentEndpoint {
         }
     }
 
+    /// `own` is an addition's second name, the server's own with its address: used when
+    /// `target`, chosen from a `Slug`, was taken while the body arrived.
     async fn sink(
         &self,
         inv: &Invocation<'_>,
         target: &Target,
         base: &str,
         conditions: Conditions,
+        own: Option<(&Target, &str)>,
     ) -> Result<Representation> {
         let content_type = inv.optional_str(ARG_CONTENT_TYPE)?;
-        let folder = target.is_container().then(|| FolderView {
-            base: base.to_string(),
-            pod: target.pod.clone(),
-            path: target.path.clone(),
-        });
         // A body whose type is not RDF is a stored file. Solid Protocol 0.11.0, section 2.1:
         // "Server MUST reject PUT, POST, and PATCH requests that contain content but lack the
         // Content-Type header field, with a status code of 400." A body with no type is read
@@ -2077,7 +2090,7 @@ impl DocumentEndpoint {
             if OTHER_RDF.contains(&media.as_str()) {
                 return Err(unsupported_rdf(&media));
             }
-            if !matches!(media.as_str(), TURTLE | JSON_LD) && folder.is_some() {
+            if !matches!(media.as_str(), TURTLE | JSON_LD) && target.is_container() {
                 return Err(Error::InvalidArgument {
                     name: ARG_CONTENT_TYPE.to_string(),
                     detail: format!(
@@ -2089,7 +2102,10 @@ impl DocumentEndpoint {
             }
             if !matches!(media.as_str(), TURTLE | JSON_LD) {
                 let media_type = file_media_type(content_type)?;
-                return self.sink_file(inv, target, media_type, conditions).await;
+                let own = own.map(|(own, _)| own);
+                return self
+                    .sink_file(inv, target, media_type, conditions, own)
+                    .await;
             }
         }
         let body = Self::body(inv).await?;
@@ -2107,7 +2123,35 @@ impl DocumentEndpoint {
                 })
             }
         };
-        let triples = parse(&body, &content_type, base)?;
+        let Some((own, own_base)) = own else {
+            return self.sink_rdf(inv, target, base, conditions, &content_type, &body);
+        };
+        let first = self.sink_rdf(inv, target, base, conditions.clone(), &content_type, &body);
+        match first {
+            // Read again under the own name, since a body's relative addresses depend on it.
+            Err(Error::Conflict(_)) if taken(self.0.pod(&target.pod)?.handle(), target)? => {
+                self.sink_rdf(inv, own, own_base, conditions, &content_type, &body)
+            }
+            answer => answer,
+        }
+    }
+
+    /// Read an RDF body as `target`'s and write it.
+    fn sink_rdf(
+        &self,
+        inv: &Invocation<'_>,
+        target: &Target,
+        base: &str,
+        conditions: Conditions,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Representation> {
+        let folder = target.is_container().then(|| FolderView {
+            base: base.to_string(),
+            pod: target.pod.clone(),
+            path: target.path.clone(),
+        });
+        let triples = parse(body, content_type, base)?;
         // Solid Protocol 0.11.0, section 5.3: "Servers MUST NOT allow HTTP PUT or PATCH on a
         // container to update its containment triples; if the server receives such a request,
         // it MUST respond with a 409 status code."
@@ -2151,6 +2195,7 @@ impl DocumentEndpoint {
         target: &Target,
         media_type: String,
         conditions: Conditions,
+        own: Option<&Target>,
     ) -> Result<Representation> {
         // A length known before reading (an inline body, a stored one) is checked before the
         // pod's store is opened; any other is counted as it is read.
@@ -2167,6 +2212,11 @@ impl DocumentEndpoint {
         drop(chunks);
         let len = staged.len();
         let guard = pod.lock();
+        // Every write to the pod holds this lock, so a name free here is free in the update.
+        let target = match own {
+            Some(own) if taken(pod.handle(), target)? => own,
+            _ => target,
+        };
         let id = staged.keep(&pod.content)?;
         let hex = file::hex(&id);
         let graph = target.graph.clone();
@@ -2265,6 +2315,9 @@ impl DocumentEndpoint {
             .collect();
         let twin = twin_path(&target.path).map(|twin| target.sibling(&twin));
         let check = Target::parse(&target.name)?;
+        // The kernel cuts the name a `Sink` was sent to. An addition is sent to the folder's
+        // addition name, so the new document's own name is cut here.
+        let added = conditions.create_only;
         let written = pod.writer.write(
             move |txn| -> std::result::Result<(bool, Option<String>, Vec<String>), TxError> {
                 if let Some(within) = &conditions.within {
@@ -2355,6 +2408,9 @@ impl DocumentEndpoint {
                 threads.extend(changed.into_iter().skip(1));
                 if created {
                     threads.extend(containment_name(target.graph.as_str()));
+                }
+                if added {
+                    threads.push(target.graph.as_str().to_string());
                 }
                 Ok((created, threads))
             }
@@ -2483,7 +2539,7 @@ impl DocumentEndpoint {
         match verb {
             Verb::Source => self.source(inv, &target, folder.as_ref()).await,
             Verb::Sink => Ok(self
-                .sink(inv, &target, &base, conditions)
+                .sink(inv, &target, &base, conditions, None)
                 .await?
                 .into_body()),
             _ => Ok(self.delete(&target, conditions, folder)?.into_body()),
@@ -2804,56 +2860,59 @@ impl AdditionEndpoint {
         }
         self.0.known(&folder)?;
         let slug = inv.optional_str(ARG_SLUG)?.map(str::to_string);
-        // Solid Protocol 0.11.0, section 5.3: "Servers MUST create a container with URI path
-        // ending /{id}/ in container / for requests including the HTTP Link header with
-        // rel="type" targeting a valid LDP container type." Any other type makes a document.
+        // Solid Protocol 0.10.0 (2022-12-31), section 5.3: "Servers MUST create a container with
+        // URI path ending /{id}/ in container / for requests including the HTTP Link header with
+        // rel="type" targeting a valid LDP container type." Version 0.11.0 removed this rule;
+        // it is kept here because clients still send it. Any other type makes a document.
         let container = matches!(
             inv.optional_str(ARG_TYPE)?,
             Some(LDP_CONTAINER | LDP_BASIC_CONTAINER)
         );
         let pod = self.0.pod(&folder.pod)?;
         let suffix = if container { "/" } else { "" };
-        let chosen = {
-            let _guard = pod.lock();
-            let store: &Store = pod.handle();
-            if !exists_in(store, folder.graph.as_str()).map_err(storage)? {
-                return Err(folder_missing(folder.graph.as_str()));
+        if !exists_in(pod.handle().as_ref(), folder.graph.as_str()).map_err(storage)? {
+            return Err(folder_missing(folder.graph.as_str()));
+        }
+        // A `Slug` is a hint: used only when it is safe and free, with and without a final
+        // slash, and the name map serves it. It may be taken before the body has arrived, so
+        // the server's own name goes along and is used then.
+        let mut hinted = None;
+        if let Some(slug) = slug.as_deref().filter(|slug| safe_slug(slug)) {
+            let name = Target::parse(&folder.sibling(&format!("{}{slug}{suffix}", folder.path)))?;
+            if !taken(pod.handle(), &name)? {
+                hinted = self
+                    .0
+                    .inner
+                    .map
+                    .url(name.graph.as_str())
+                    .map(|url| (name, url));
             }
-            // A `Slug` is a hint: used only when it is safe and free, with and without a final
-            // slash, and the name map serves it.
-            let mut chosen = None;
-            if let Some(slug) = slug.as_deref().filter(|slug| safe_slug(slug)) {
-                let path = format!("{}{slug}{suffix}", folder.path);
-                let name = folder.sibling(&path);
-                let twin = twin_path(&path).map(|twin| folder.sibling(&twin));
-                let free = !exists_in(store, &name).map_err(storage)?
-                    && match &twin {
-                        Some(twin) => !exists_in(store, twin).map_err(storage)?,
-                        None => true,
-                    };
-                if free && self.0.inner.map.url(&name).is_some() {
-                    chosen = Some(name);
-                }
-            }
-            match chosen {
-                Some(name) => name,
-                None => folder.sibling(&format!("{}{}{suffix}", folder.path, minted_id()?)),
-            }
-        };
+        }
         drop(pod);
-        let target = Target::parse(&chosen)?;
+        let own =
+            Target::parse(&folder.sibling(&format!("{}{}{suffix}", folder.path, minted_id()?)))?;
         // Refused in the words of the request's own target, never the chosen name.
-        folder.require(inv.capability, Mode::Append, &target.region())?;
-        let base = self.0.known(&target)?;
+        for name in hinted.iter().map(|(name, _)| name).chain([&own]) {
+            folder.require(inv.capability, Mode::Append, &name.region())?;
+        }
+        // None when the own name would be longer than the name map serves; a short `Slug` may
+        // still fit.
+        let own_base = self.0.inner.map.url(own.graph.as_str());
         let conditions = Conditions {
             if_match: None,
             if_none_match: None,
             create_only: true,
             within: Some(folder.graph.clone()),
         };
-        DocumentEndpoint(self.0.clone())
-            .sink(inv, &target, &base, conditions)
-            .await
+        let documents = DocumentEndpoint(self.0.clone());
+        match (&hinted, own_base.as_deref()) {
+            (Some((name, base)), own_base) => {
+                let own = own_base.map(|own_base| (&own, own_base));
+                documents.sink(inv, name, base, conditions, own).await
+            }
+            (None, Some(own_base)) => documents.sink(inv, &own, own_base, conditions, None).await,
+            (None, None) => Err(own.not_served()),
+        }
     }
 }
 

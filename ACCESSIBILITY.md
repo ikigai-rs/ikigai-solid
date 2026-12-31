@@ -102,8 +102,9 @@ DNS and certificate setup are outside the library.
     - `{name} names no folder this server serves`, after "not found:", for an addition name whose
       path is not a folder's (`an_addition_needs_its_folder_to_exist`)
     - `{name} was taken while this was being added; nothing was written; send it again`, after
-      "conflict:": reached only when another write takes a `Slug`'s name between the server's
-      choice and its write, a race no test sets up; not pinned
+      "conflict:": reached only when a name of 128 random bits exists already; not pinned. A
+      `Slug` taken while the body arrives gives the server's own name instead
+      (`a_slug_taken_while_the_body_arrives_gives_the_servers_name`)
   - Folders (build item B3, part 1), each pinned by the test named beside it in
     `crates/ikigai-solid/tests/folder.rs`:
     - `{name} is a folder, and the server lists its members: a body may not say ldp:contains
