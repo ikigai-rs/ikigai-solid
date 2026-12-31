@@ -152,7 +152,8 @@ Solid documents.
   worked out from the names in the pod's store each time it is read, and never stored or
   written. Reading it needs `read` on the folder. `document::containment_name` gives it.
 - **Writing.** `Sink` on a folder replaces its own triples. A body that says `ldp:contains`
-  about the folder is refused as a conflict, and so is a body that is not RDF. Writing
+  about the folder is refused as a conflict, so the body a folder is served as cannot be written back as it is.
+  A body that is not RDF is refused as an invalid argument. Writing
   `a/b/c.ttl` makes `a/` and `a/b/` when they are missing, in the same store update. Creating
   needs `append` on the nearest folder that exists and on each missing one, and `write` on the
   document.
@@ -162,9 +163,10 @@ Solid documents.
   other way round. Nothing can be created under a document. All three are conflicts.
 - **Last write.** `Documents::last_modified` on a folder changes when its own triples or its
   list of members change, and not when a member's content changes (Protocol 0.12 draft).
-- **Caching.** Call `Documents::on_cut` once with a function that cuts a golden thread in the
-  host's kernel (hold the kernel weakly). Creating or deleting a member then cuts its folder's
-  list (the thread is the list's name), and a folder and its list are answered cacheable.
+- **Caching.** For every kernel that mounts the space, a rebuilt one included, call
+  `Documents::on_cut` with a function that cuts a golden thread in it (hold the kernel weakly).
+  Creating or deleting a member then cuts its folder's list (the thread is the list's name),
+  and a folder and its list are answered cacheable.
   Replacing a member does not cut it. Without `on_cut`, they are answered uncached.
 - **Older pods.** When a pod written before folders is opened, the folders its documents are
   in, and its root, are added in one store update. Opening it again changes nothing.

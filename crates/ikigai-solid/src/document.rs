@@ -112,12 +112,9 @@ pub const MAX_PARSED_BYTES: usize = 64 << 20;
 /// 64 MiB. Checked before the parse, by one rule for both types.
 ///
 /// A declaration is an `@prefix`, `PREFIX`, `@base` or `BASE` in Turtle, and a term, `@vocab` or
-/// `@base` in a JSON-LD context. The parser holds each declared name resolved, and a resolved
-/// name can be no longer than all those addresses together, so the product bounds what is
-/// held. Without it, memory grows with the square of the body: a Turtle body of 46 KB with one
-/// long `@base` and 1,500 lines `@prefix p1:<>.` held 30 MB, and 1 MB would hold about 15 GB;
-/// 768 JSON-LD terms that share one long prefix do the same. 200 ordinary prefixes, or 700
-/// ordinary terms, stay far below the bound.
+/// `@base` in a JSON-LD context. A resolved name can be no longer than all those addresses
+/// together, so the product bounds what the declarations of one body can come to. 200 ordinary
+/// prefixes, or 700 ordinary terms, stay far below it.
 pub const MAX_DECLARED_BYTES: usize = 64 << 20;
 
 /// The fixed cost counted for each parsed triple, besides its terms' bytes. Measured
@@ -335,14 +332,14 @@ struct Slot {
 
 /// What a host gives [`Documents::on_cut`]: called with each golden thread a write changed
 /// besides the kernel's own (a folder's list of members).
-type Cut = Box<dyn Fn(&str) + Send + Sync>;
+type Cut = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct Inner {
     map: NameMap,
     root: PathBuf,
     limits: Limits,
     open: Mutex<HashMap<String, Slot>>,
-    cut: std::sync::OnceLock<Cut>,
+    cuts: std::sync::RwLock<Vec<Cut>>,
 }
 
 /// The document mount: a pod's RDF documents, one store per pod. `Clone` shares the stores.
@@ -383,7 +380,7 @@ impl Documents {
                 root,
                 limits,
                 open: Mutex::new(HashMap::new()),
-                cut: std::sync::OnceLock::new(),
+                cuts: std::sync::RwLock::new(Vec::new()),
             }),
         })
     }
@@ -399,22 +396,41 @@ impl Documents {
     /// Give the mount the host's way to cut a golden thread, usually
     /// `move |thread| kernel.cut(thread)` through a weak reference to the kernel. A write that
     /// creates or deletes a member of a folder calls it with the folder's list's name once the
-    /// store update is written. Set once; a second call is ignored and returns `false`.
+    /// store update is written, and with the name of each folder the write made on the way.
+    /// It is called after the pod's lock is released, before the write is answered.
     ///
-    /// Until it is set, a folder and its list are answered uncached, since nothing could tell
-    /// the kernel's cache that a list changed.
-    pub fn on_cut(&self, cut: impl Fn(&str) + Send + Sync + 'static) -> bool {
-        self.inner.cut.set(Box::new(cut)).is_ok()
+    /// Call it once for **every** kernel that mounts [`space`](Self::space), a rebuilt one
+    /// included: each is cut on every write. Until it is called, a folder and its list are
+    /// answered uncached, since nothing could tell a kernel's cache that a list changed.
+    pub fn on_cut(&self, cut: impl Fn(&str) + Send + Sync + 'static) {
+        self.inner
+            .cuts
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::new(cut));
     }
 
-    fn cut(&self, thread: &str) {
-        if let Some(cut) = self.inner.cut.get() {
-            cut(thread);
+    fn cut(&self, threads: &[String]) {
+        let cuts = self
+            .inner
+            .cuts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for cut in &cuts {
+            for thread in threads {
+                cut(thread);
+            }
         }
     }
 
     fn caches(&self) -> bool {
-        self.inner.cut.get().is_some()
+        !self
+            .inner
+            .cuts
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
     }
 
     /// How many pod stores are open now.
@@ -494,7 +510,7 @@ impl Documents {
         let all_named = named_all(writer.store())?;
         file::sweep(&content, &all_named).map_err(|e| did_not_open(&e))?;
         // A pod written before folders holds documents and no folders: add them now.
-        add_missing_folders(&writer, pod)?;
+        add_missing_folders(&writer, pod).map_err(|e| did_not_open(&e))?;
         let store = Arc::new(PodStore {
             _store: store,
             writer,
@@ -2081,11 +2097,14 @@ impl DocumentEndpoint {
             },
         );
         drop(guard);
-        let verb = if written? { "created" } else { "replaced" };
+        let (created, threads) = written?;
+        self.0.cut(&threads);
+        let verb = if created { "created" } else { "replaced" };
         Ok(ack(format!("{verb} {}", target.name)))
     }
 
     /// [`write_locked`](Self::write_locked), taking the pod's content lock.
+    // One write's facts, passed once: a struct for them would only name them twice.
     #[allow(clippy::too_many_arguments)]
     fn write(
         &self,
@@ -2097,8 +2116,12 @@ impl DocumentEndpoint {
         new: Option<&str>,
         record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
     ) -> Result<bool> {
-        let _guard = pod.lock();
-        self.write_locked(pod, inv, target, conditions, folder, new, record)
+        let guard = pod.lock();
+        let written = self.write_locked(pod, inv, target, conditions, folder, new, record);
+        drop(guard);
+        let (created, threads) = written?;
+        self.0.cut(&threads);
+        Ok(created)
     }
 
     /// One store update that replaces or creates the document: when creating, Append on the
@@ -2106,9 +2129,10 @@ impl DocumentEndpoint {
     /// the refusal of a name whose twin with or without a final slash exists or that is under
     /// a document; the conditions; the removal of everything of the old document, `record`'s
     /// new content and the last write's time. Then the old bytes, or the new ones `new` names
-    /// when the update was refused, are removed unless a record names them, and the lists that
-    /// changed are cut. Returns whether the document was created. Called with the pod's content
-    /// lock held.
+    /// when the update was refused, are removed unless a record names them. Returns whether the
+    /// document was created, and the golden threads the caller cuts once it has released the
+    /// pod's content lock, which is held here.
+    // One write's facts, passed once: a struct for them would only name them twice.
     #[allow(clippy::too_many_arguments)]
     fn write_locked(
         &self,
@@ -2119,7 +2143,7 @@ impl DocumentEndpoint {
         folder: Option<FolderView>,
         new: Option<&str>,
         record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<String>)> {
         let (graph, name, capability) = (
             target.graph.clone(),
             target.name.clone(),
@@ -2214,13 +2238,17 @@ impl DocumentEndpoint {
                 if let Some(old) = old.filter(|old| Some(old.as_str()) != new) {
                     pod.collect(&old);
                 }
-                for folder in &changed {
-                    self.cut_list(folder);
+                // The nearest folder that existed, whose list changed, comes first; the others
+                // were made by this write, so an answer that hangs on their absence goes too.
+                let mut threads: Vec<String> = changed
+                    .iter()
+                    .filter_map(|folder| containment_name(folder))
+                    .collect();
+                threads.extend(changed.into_iter().skip(1));
+                if created {
+                    threads.extend(containment_name(target.graph.as_str()));
                 }
-                if created && target.is_container() {
-                    self.cut_list(target.graph.as_str());
-                }
-                Ok(created)
+                Ok((created, threads))
             }
             Err(error) => {
                 if let Some(new) = new {
@@ -2228,13 +2256,6 @@ impl DocumentEndpoint {
                 }
                 Err(error.into())
             }
-        }
-    }
-
-    /// Cut the golden thread of the list of the folder named `folder`.
-    fn cut_list(&self, folder: &str) {
-        if let Some(list) = containment_name(folder) {
-            self.0.cut(&list);
         }
     }
 
@@ -2247,7 +2268,7 @@ impl DocumentEndpoint {
         let pod = self.0.pod(&target.pod)?;
         let (graph, name) = (target.graph.clone(), target.name.clone());
         let parent = NamedNode::new_unchecked(target.container());
-        let _guard = pod.lock();
+        let guard = pod.lock();
         let old = pod
             .writer
             .write(move |txn| -> std::result::Result<Option<String>, TxError> {
@@ -2279,10 +2300,12 @@ impl DocumentEndpoint {
         if let Some(old) = old {
             pod.collect(&old);
         }
-        self.cut_list(&target.container());
-        if target.is_container() {
-            self.cut_list(target.graph.as_str());
-        }
+        drop(guard);
+        let threads: Vec<String> = [target.container(), target.graph.as_str().to_string()]
+            .iter()
+            .filter_map(|folder| containment_name(folder))
+            .collect();
+        self.0.cut(&threads);
         Ok(ack(format!("deleted {}", target.name)))
     }
 

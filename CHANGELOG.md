@@ -17,8 +17,10 @@ the release that carries it.
   Deleting a folder with members, and deleting the root, are refused. A name with and without
   its final slash is one name, and nothing is created under a document. A folder's last write
   changes with its own triples and its list. New: `Documents::on_cut`, which a host gives a
-  function that cuts a golden thread; creating or deleting a member cuts its folder's list, and
-  with it set, folders and lists are answered cacheable. **A pod written before this change**
+  function that cuts a golden thread, once for every kernel that mounts the space. Creating or
+  deleting a member cuts its folder's list, and making a folder on the way to a document cuts
+  that folder's own name too, after the pod's lock is released. With it set, folders and lists
+  are answered cacheable. Opening a pod now reads every name in it. **A pod written before this change**
   gets its folders, and its root, in one store update when it is first opened. The sentence
   "is a container, and containers are not served yet" is gone; new sentences are in
   `ACCESSIBILITY.md`.
@@ -60,7 +62,7 @@ the release that carries it.
   before the parse (`document::MAX_DECLARED_BYTES`); a read no longer parses `if-match` and
   `if-none-match`, so a malformed one does not refuse it. New dependency: serde.
 - The document mount's second round (bounds): a JSON-LD body whose contexts define more than 768
-  terms in total is refused before the parse (a chain of terms overflowed the parser's stack); a
+  terms in total is refused before the parse; a
   body that takes more than 64 MiB once read (term bytes plus 192 per triple) is refused while it
   is read; blank nodes keep their stored labels when served, so reads stay fast and two reads give
   one `ETag`; `if-none-match` compares weakly and a malformed condition is refused; a condition

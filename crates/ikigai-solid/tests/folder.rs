@@ -40,12 +40,12 @@ fn wired(root: &Path) -> (Documents, Arc<Kernel>, Arc<Mutex<Vec<String>>>) {
     let (documents, kernel) = mount(root);
     let cuts = Arc::new(Mutex::new(Vec::new()));
     let (weak, seen) = (Arc::downgrade(&kernel), Arc::clone(&cuts));
-    assert!(documents.on_cut(move |thread| {
+    documents.on_cut(move |thread| {
         seen.lock().unwrap().push(thread.to_string());
         if let Some(kernel) = weak.upgrade() {
             kernel.cut(thread);
         }
-    }));
+    });
     (documents, kernel, cuts)
 }
 
@@ -350,15 +350,137 @@ async fn creating_and_deleting_a_member_cut_the_list_and_replacing_it_does_not()
     .is_empty());
 
     // Creating a document two folders down cuts each list that changed: the nearest folder
-    // that exists, and the folder made in between.
+    // that exists, and the folder made in between, whose own name is cut too.
     cuts.lock().unwrap().clear();
     put(&kernel, &owner, &doc("alice", "notes/x/y"), TURTLE, CARD)
         .await
         .unwrap();
     assert_eq!(
         cuts.lock().unwrap().as_slice(),
-        [thread.clone(), list("alice", "notes/x/")]
+        [
+            thread.clone(),
+            list("alice", "notes/x/"),
+            doc("alice", "notes/x/")
+        ]
     );
+}
+
+/// Answers whether a folder is there, and is cached: what any resource built on a folder does.
+struct IsThere(String);
+
+#[async_trait::async_trait]
+impl ikigai_core::Endpoint for IsThere {
+    async fn invoke(&self, inv: &ikigai_core::Invocation<'_>) -> Result<Representation, Error> {
+        let there = match inv.source(&Iri::parse(self.0.clone()).unwrap()).await {
+            Ok(_) => "yes",
+            Err(Error::NotFound(_)) => "no",
+            Err(other) => return Err(other),
+        };
+        let plain = ikigai_core::ReprType::new("text/plain");
+        Ok(Representation::new(plain, there.as_bytes().to_vec()).cacheable())
+    }
+
+    fn name(&self) -> &str {
+        "is-there"
+    }
+}
+
+/// A folder and its list, absent and then made (by a deep write or by name), then deleted:
+/// a cached answer that hung on them follows each time.
+#[tokio::test]
+async fn what_hangs_on_a_folder_follows_when_it_is_made_and_deleted() {
+    let owner = Capability::root();
+    for (made_by, read) in [
+        ("a/b/c", doc("alice", "a/b/")),
+        ("a/b/c", list("alice", "a/b/")),
+        ("a/b/", doc("alice", "a/b/")),
+        ("a/b/", list("alice", "a/b/")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = Documents::new(map(), dir.path()).unwrap();
+        let space = documents.space().bind(
+            ikigai_core::Exact::new("urn:x:is-there"),
+            IsThere(read.clone()),
+        );
+        let kernel = Arc::new(Kernel::new(Arc::new(space)));
+        let weak = Arc::downgrade(&kernel);
+        documents.on_cut(move |thread| {
+            if let Some(kernel) = weak.upgrade() {
+                kernel.cut(thread);
+            }
+        });
+        let ask = || async { said(get(&kernel, &owner, "urn:x:is-there", None).await) };
+        assert_eq!(ask().await, "no");
+        assert!(kernel.is_cached(&request(Verb::Source, "urn:x:is-there"), &owner));
+        put(&kernel, &owner, &doc("alice", made_by), TURTLE, "")
+            .await
+            .unwrap();
+        assert_eq!(ask().await, "yes", "{made_by} made {read}");
+        if made_by != "a/b/" {
+            delete(&kernel, &owner, &doc("alice", made_by))
+                .await
+                .unwrap();
+        }
+        assert_eq!(ask().await, "yes");
+        delete(&kernel, &owner, &doc("alice", "a/b/"))
+            .await
+            .unwrap();
+        assert_eq!(ask().await, "no", "{read} after its folder was deleted");
+    }
+}
+
+/// A host that rebuilds its kernel, or mounts two, wires each: none keeps an old list.
+#[tokio::test]
+async fn every_wired_kernel_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = Capability::root();
+    let (documents, first, _) = wired(dir.path());
+    let second = Arc::new(Kernel::new(Arc::new(documents.space())));
+    let weak = Arc::downgrade(&second);
+    documents.on_cut(move |thread| {
+        if let Some(kernel) = weak.upgrade() {
+            kernel.cut(thread);
+        }
+    });
+    for kernel in [&first, &second] {
+        get(kernel, &owner, ALICE_ROOT, None).await.unwrap();
+    }
+    put(&second, &owner, &doc("alice", "new"), TURTLE, CARD)
+        .await
+        .unwrap();
+    for kernel in [&first, &second] {
+        let root = get(kernel, &owner, ALICE_ROOT, None).await.unwrap();
+        assert_eq!(members(&root, ALICE), vec![at("new")]);
+    }
+}
+
+/// The cut is called with the pod's lock released: one that writes to the same pod returns.
+#[test]
+fn a_cut_may_write_to_the_pod() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, kernel) = mount(dir.path());
+    let weak = Arc::downgrade(&kernel);
+    let write = |kernel: Arc<Kernel>, path: &str| {
+        let name = doc("alice", path);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime
+                .block_on(put(&kernel, &Capability::root(), &name, TURTLE, ""))
+                .unwrap();
+        })
+    };
+    let once = std::sync::atomic::AtomicBool::new(false);
+    documents.on_cut(move |_| {
+        if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            write(weak.upgrade().unwrap(), "log").join().unwrap();
+        }
+    });
+    let (done, finished) = std::sync::mpsc::channel();
+    let first = write(kernel, "x");
+    std::thread::spawn(move || done.send(first.join().is_ok()));
+    assert_eq!(finished.recv_timeout(Duration::from_secs(20)), Ok(true));
 }
 
 #[tokio::test]
@@ -421,6 +543,12 @@ async fn a_folder_write_replaces_its_own_triples_and_never_its_list() {
              say ldp:contains about it; nothing was written"
         )
     );
+    // The same said in JSON-LD, from the member's side.
+    let reversed = format!(r#"{{"@id":"a","@reverse":{{"{LDP}contains":{{"@id":""}}}}}}"#);
+    let refused = put(&kernel, &owner, &folder, JSON_LD, &reversed)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Conflict(_)), "{refused}");
     // ldp:contains about something else is the writer's own data.
     put(
         &kernel,

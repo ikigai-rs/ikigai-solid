@@ -539,8 +539,7 @@ async fn context_chain_child() {
     let (_, kernel) = mount(dir.path());
     let owner = Capability::root();
     let name = doc("alice", "chain");
-    // The longest chain ikigai-rdf's check lets through is parsed without overflowing, and one
-    // term more is refused before the parse.
+    // The longest chain ikigai-rdf's check lets through is kept, and one term more is refused.
     let depth = ikigai_rdf::MAX_JSON_LD_CONTEXT_DEPTH;
     put(&kernel, &owner, &name, JSON_LD, &context_chain(depth), &[])
         .await
