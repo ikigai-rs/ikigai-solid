@@ -92,7 +92,24 @@ DNS and certificate setup are outside the library.
     #5430 makes it reachable.
   - `{name} names no document this server serves`
   - `{name} does not exist` (a read and a delete)
-  - `{name} is a container, and containers are not served yet (ledger #5429)`
+  - Folders (build item B3, part 1), each pinned by the test named beside it in
+    `crates/ikigai-solid/tests/folder.rs`:
+    - `{name} is a folder, and the server lists its members: a body may not say ldp:contains
+      about it; nothing was written` (`a_folder_write_replaces_its_own_triples_and_never_its_list`)
+    - `unsupported: {name} is a folder, and a folder holds RDF only: send text/turtle or
+      application/ld+json, not {type}`, after "invalid argument `content-type`:" (same test)
+    - `{name} cannot be created, because {other name} exists, and a name with and without a
+      final slash is one name; nothing was written`
+      (`a_name_with_and_without_the_slash_is_one_name`)
+    - `{name} cannot be created, because {other name} is a document, and a document cannot have
+      members; nothing was written` (same test)
+    - `{name} is a folder that still has members; delete them first; nothing was deleted`
+      (`deleting_needs_write_and_an_empty_folder_and_never_takes_the_root`)
+    - `{name} is the pod's root folder, which cannot be deleted` (same test)
+    - `{name} names no folder this server serves`, `{name} does not exist`, `{name} needs read
+      access, which this request does not have` and `{name} is the list of a folder's members,
+      which the server works out from the names in the pod; it cannot be written`, said of a
+      folder's list (`folder_sentences_are_plain_words`)
   - `not acceptable: {type} is not served; a document is served as text/turtle or
     application/ld+json`
   - `unsupported: a document is written as text/turtle or application/ld+json, not {type}`:
@@ -129,6 +146,10 @@ DNS and certificate setup are outside the library.
     written`
   - `a JSON-LD document's contexts may define at most 768 terms, and this body defines {count};
     nothing was written`
+  - ikigai-rdf 0.7.2's own sentence, `this JSON-LD has a context whose terms lead to one another
+    more than 64 deep (MAX_JSON_LD_CONTEXT_DEPTH), …`, for a chain of context terms longer than
+    64; its start is pinned by `context_chain_child` in `crates/ikigai-solid/tests/document.rs`.
+    The words belong to ikigai-rdf.
   - `a document may take at most 67108864 bytes once read, and this body takes more; nothing was
     written`
   - `a document's declarations may hold at most 67108864 bytes once resolved, and this body's
@@ -218,7 +239,7 @@ and not yet served. None has been reviewed with a screen reader.
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
-| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; run by `cargo test` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; run by `cargo test` |
 | Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
 | Text faces read by a screen reader | Blocked | the document mount serves Turtle and JSON-LD faces, which are data for apps rather than text for people; no human-readable face exists yet, and no screen-reader session has been run |
 

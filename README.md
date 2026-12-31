@@ -139,7 +139,39 @@ file is served only as its own type and Solid asks for Turtle and JSON-LD of eve
 - **What the caller is told** when the bytes cannot be read or written is a fixed sentence
   (`file::CONTENT_FAILED`). The detail, with the path, goes to the host's log through `tracing`.
 
-Containers (folders) and access lists come in later changes.
+### Folders
+
+A name whose path is empty (the pod's root) or ends in `/` is a folder, a "container" in the
+Solid documents.
+
+- **Reading.** `Source` on a folder serves its own triples, the types `ldp:Container`,
+  `ldp:BasicContainer` and `ldp:Resource`, and one `ldp:contains` triple for each direct member,
+  in Turtle or JSON-LD. Every pod's root exists. The list may name members the reader cannot
+  open, as the Solid documents describe.
+- **The list alone** is `urn:solid:containment:pod:{pod}:path:{path}`, a name of its own. It is
+  worked out from the names in the pod's store each time it is read, and never stored or
+  written. Reading it needs `read` on the folder. `document::containment_name` gives it.
+- **Writing.** `Sink` on a folder replaces its own triples. A body that says `ldp:contains`
+  about the folder is refused as a conflict, so the body a folder is served as cannot be written back as it is.
+  A body that is not RDF is refused as an invalid argument. Writing
+  `a/b/c.ttl` makes `a/` and `a/b/` when they are missing, in the same store update. Creating
+  needs `append` on the nearest folder that exists and on each missing one, and `write` on the
+  document.
+- **Deleting** needs `write` on the target and on its folder. A folder with members is refused
+  as a conflict, and the pod's root is never deleted.
+- **One name with and without the slash.** While `a/` exists, `a` cannot be created, and the
+  other way round. Nothing can be created under a document. All three are conflicts.
+- **Last write.** `Documents::last_modified` on a folder changes when its own triples or its
+  list of members change, and not when a member's content changes (Protocol 0.12 draft).
+- **Caching.** For every kernel that mounts the space, a rebuilt one included, call
+  `Documents::on_cut` with a function that cuts a golden thread in it (hold the kernel weakly).
+  Creating or deleting a member then cuts its folder's list (the thread is the list's name),
+  and a folder and its list are answered cacheable.
+  Replacing a member does not cut it. Without `on_cut`, they are answered uncached.
+- **Older pods.** When a pod written before folders is opened, the folders its documents are
+  in, and its root, are added in one store update. Opening it again changes nothing.
+
+Access lists come in a later change.
 
 ## Solid Protocol 0.12
 
@@ -151,7 +183,7 @@ change log (its appendix A) lists these differences from 0.11.0:
 
 | Change in 0.12.0 | Section | Here |
 |---|---|---|
-| A server MUST send `Last-Modified` on `GET` and `HEAD` | 2.1 | **Follow.** `Documents::last_modified` gives it for RDF documents and stored files. The door (B7) writes the header. |
+| A server MUST send `Last-Modified` on `GET` and `HEAD` | 2.1 | **Follow.** `Documents::last_modified` gives it for RDF documents, stored files and folders (a folder's changes with its own triples and its list). The door (B7) writes the header. |
 | A creator is defined; a server that states one records it with `dcterms:creator` in the description resource | 1.1, 4.3.2 | **Follow.** This server states no creator: the rule applies only to a server that states one. |
 | A server MUST NOT let `PUT` or `PATCH` change creator statements (`409`) | 5.3 | **Follow** when a creator is stated. None is yet. |
 | N3 Patch: blank nodes allowed in insertions, refused in deletions; one blank node not in both insertions and conditions | 5.3.1 | **Follow**, in N3 Patch (B4). |
@@ -167,8 +199,8 @@ keeps no creator, and nothing records who wrote or read what.
 LDN specification by implementing the Receiver parts to receive notifications and make Inbox
 contents available [LDN]." What already meets it: a JSON-LD body is stored and served as
 `application/ld+json`, so a notification written to a known name is kept and read back. What is
-missing: `POST` to an inbox container with a name the server chooses, and an inbox's listing
-(containers, ledger #5429); the `ldp:inbox` link a sender finds the inbox by, and the answers'
+missing: `POST` to an inbox container with a name the server chooses (part 2 of build item B3);
+the `ldp:inbox` link a sender finds the inbox by, and the answers'
 status and `Location` (the door, B7); and rules that let a sender append to an inbox it cannot
 read (access lists, ledger #5430). So this server is not yet an LDN receiver.
 
@@ -191,14 +223,21 @@ read (access lists, ledger #5430). So this server is not yet an LDN receiver.
   `if-none-match` for the check to be part of the write.
 - Documents: one lock is held for all pods while a pod's store opens, so a slow opening delays
   requests for other pods. Left for a later item.
-- Documents: no face is cached yet, though the design note says each is; every read serializes
-  the document again. Left for a later item.
+- Documents: no document's face is cached yet, though the design note says each is; every read
+  serializes the document again. Folders and their lists are cached when the host gives
+  `Documents::on_cut`. The rest is left for a later item.
 - Documents: a failed `if-match` or `if-none-match` and a conflict are both `Error::Conflict`, so
   the door cannot tell `412` from `409` yet. Left for a later item.
 - Documents: a served document can be larger than the 16 MiB body limit once prefixes are written
   out in full. Left for a later item.
-- Documents: the count of JSON-LD context terms (768) is checked here. ikigai-jsonld has its own
-  check, which is not public; this one is to be replaced by it once it is published.
+- Documents: a JSON-LD body's contexts may define at most 768 terms, counted here, and ikigai-rdf
+  0.7.2's `check_json_nesting` also limits how long a chain of context terms may be (64).
+- Folders: a folder's list is worked out by reading every name in the pod's store. Measured in a
+  release build: about 17 ms for a folder of 10 in a pod of 10,000 documents, and 23 ms for a
+  folder of 10,000 (`tests/measure_folder.rs`).
+- Folders: a pod written before folders that holds both a document `a` and a document under
+  `a/` gets the folder `a/` beside `a` when it is opened. The rule that one name cannot be both is
+  checked when a name is created, so the two stay until one is deleted.
 - Documents: a pod key with a byte outside `a-z0-9-_.` now names a percent-encoded directory, so
   an existing directory for such a key must be renamed (see the pull request's upgrade notes).
 - Stored files: a stored file is read with ordinary blocking file reads of 64 KiB on the task
