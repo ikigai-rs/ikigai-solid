@@ -7,6 +7,7 @@
 //! [`fetch`] reads profiles, issuer discovery and key sets from public addresses only.
 #![forbid(unsafe_code)]
 
+pub mod acl;
 pub mod address;
 pub mod document;
 pub mod fetch;

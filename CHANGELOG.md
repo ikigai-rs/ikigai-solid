@@ -12,6 +12,25 @@ the release that carries it.
   cached absence of a document, and a cached folder whose own triples were replaced, no longer
   outlive the write in another kernel. The kernel that took the write cuts the name twice: one
   more cut of a thread per write. The documentation of `on_cut` lists every name it is given.
+- **Access lists are read and enforced** (ledger #5432, part 1 of 3; new module
+  `ikigai_solid::acl`). A document or folder with its own access list,
+  `urn:solid:acl:pod:{pod}:path:{path}`, is governed by it (`own:`); any other by the nearest
+  folder above it that has one (`inherited:`); the root otherwise. Every read, write, delete,
+  addition and folder list now checks that region, after a check before any store is opened that
+  the caller holds the mode on some region that could govern the name. **A pod with no list
+  behaves as before**; in a pod with lists, a scope on the root's `inherited:` region no longer
+  reaches below a folder with a list of its own. `acl::translate` reads one list's Turtle
+  (at most 256 KiB, 4096 triples and 256 authorizations) for one agent; `acl::compose` reads
+  every list of a pod (at most 1024), fails the whole pod closed on any list that does not parse
+  or uses a refused feature, any `acl:condition` included, and adds the owner's Control on every
+  region. `acl::grant_name` names the composition, and `Documents::grant` works it out from the pod's
+  store (its lists, one at a time, and each group document of the same pod they name, once),
+  kept until any write or delete in the pod and no longer than its store is open, at most
+  65,536 scopes for each pod; what a list or a group takes once read is bounded too
+  (4 MiB and 16 MiB). A write or a delete is checked again when its body has arrived, and a
+  folder's cached answers depend on the pod's access lists. It is not served as a resource yet, and the door must pass `owner` only
+  from the storage record. Nothing can write a list through the server
+  yet (part 2). New sentences are in `ACCESSIBILITY.md`.
 - Adding to a folder under a name the server chooses (`ikigai_solid::document`, build item B3,
   part 2, ledger #5520). A new name, `urn:solid:addition:pod:{pod}:path:{folder}`
   (`document::addition_name`): `Sink` on it writes a new document in the existing folder and
