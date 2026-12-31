@@ -26,7 +26,15 @@ the release that carries it.
   `ACCESSIBILITY.md`.
 - JSON-LD bodies are also checked by ikigai-rdf 0.7.2's `check_json_nesting`, which limits a
   chain of context terms to 64 (now required: ikigai-rdf 0.7.2). The 768-term count stays.
-
+- A demonstration of a pod in a person's own space, on the kernel alone (ledger #5448), in
+  `crates/ikigai-solid/tests/demo.rs` only: no library code, no new dependency, nothing a host
+  mounts. Two people and two local folders standing in for pods; a corridor per person
+  (`urn:solid:space:pod:{pod}`) resolves `urn:solid:mine:path:{path}` to their own
+  `urn:solid:document:pod:{pod}:path:{path}`, and a visitor's request for it resolves nowhere;
+  `urn:solid:demo:page` composes the shared text (one cache entry for everyone) and the person's
+  own panel (`urn:solid:demo:panel`). Its tests show an agent narrowed to `course/`, a change
+  reaching the page through a cut listener, a pod taken away leaving nothing cached, and no answer
+  from one pod served to the other. Its sentences are in `ACCESSIBILITY.md`.
 - Stored files (`ikigai_solid::document` and the new `ikigai_solid::file`, build item B2, part
   2): a `Sink` whose `content-type` is not `text/turtle` or `application/ld+json` keeps the body
   as a file (RDF in a type this server does not read is refused), at most 256 MiB (`file::MAX_FILE_BYTES`), counted as it is read, with nothing kept
