@@ -17,8 +17,11 @@ the release that carries it.
   every list of a pod (at most 1024), fails the whole pod closed on any list that does not parse
   or uses a refused feature, any `acl:condition` included, and adds the owner's Control on every
   region. `acl::grant_name` names the composition, and `Documents::grant` works it out from the pod's
-  store (its lists, and each group document of the same pod they name), cached until any write
-  or delete in the pod; it is not served as a resource yet, and the door must pass `owner` only
+  store (its lists, one at a time, and each group document of the same pod they name, once),
+  kept until any write or delete in the pod and no longer than its store is open, at most
+  65,536 scopes for each pod; what a list or a group takes once read is bounded too
+  (4 MiB and 16 MiB). A write or a delete is checked again when its body has arrived, and a
+  folder's cached answers depend on the pod's access lists. It is not served as a resource yet, and the door must pass `owner` only
   from the storage record. Nothing can write a list through the server
   yet (part 2). New sentences are in `ACCESSIBILITY.md`.
 - Adding to a folder under a name the server chooses (`ikigai_solid::document`, build item B3,

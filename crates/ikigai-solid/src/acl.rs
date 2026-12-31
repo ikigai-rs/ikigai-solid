@@ -10,12 +10,15 @@
 //! Nothing can write a list through the server yet (part 2), and conditions are refused until
 //! part 3 honors two kinds of them.
 
-use std::collections::{BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use oxrdf::{NamedOrBlankNode, Quad, Term, Triple};
+use oxrdf::{NamedOrBlankNode, Term, Triple};
 use oxrdfio::{RdfFormat, RdfParser};
 
-use crate::document::{acl_name, Mode, Region, ACL_PREFIX, DOCUMENT_PREFIX};
+use crate::document::{
+    acl_name, declares_at_most, triple_cost, Mode, Region, ACL_PREFIX, DOCUMENT_PREFIX,
+};
 
 /// The most access lists one pod may hold for its grant to be composed. Past it the pod fails
 /// closed: nobody but the owner gets anything there.
@@ -31,8 +34,14 @@ pub const MAX_LIST_TRIPLES: usize = 16 * MAX_AUTHORIZATIONS_PER_LIST;
 /// The most triples one group document may hold, counted while it is parsed; past it the
 /// group is refused as too large, whatever its members.
 pub const MAX_GROUP_TRIPLES: usize = 4 * MAX_GROUP_MEMBERS;
+/// The most memory one list may take once read, counted as a document's body is
+/// ([`crate::document::MAX_PARSED_BYTES`]), since neither its size nor its triples bound that.
+pub const MAX_LIST_PARSED_BYTES: usize = 4 << 20;
+/// The most memory one group document may take once read.
+pub const MAX_GROUP_PARSED_BYTES: usize = 16 << 20;
 
 const ACL: &str = "http://www.w3.org/ns/auth/acl#";
+const AUTHORIZATION: &str = "http://www.w3.org/ns/auth/acl#Authorization";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const FOAF_AGENT: &str = "http://xmlns.com/foaf/0.1/Agent";
 const VCARD_HAS_MEMBER: &str = "http://www.w3.org/2006/vcard/ns#hasMember";
@@ -85,6 +94,30 @@ pub fn governing_region(pod: &str, name: &str, mut has_list: impl FnMut(&str) ->
     }
 }
 
+/// The region that governs each of `folders`, the paths of the folders above one document from
+/// the root down: [`governing_region`] of each, asking once per folder rather than once per
+/// folder above each.
+pub(crate) fn governing_regions(
+    pod: &str,
+    folders: &[&str],
+    mut has_list: impl FnMut(&str) -> bool,
+) -> Vec<Region> {
+    let root = format!("{DOCUMENT_PREFIX}{pod}:path:");
+    let mut nearest = root.clone();
+    folders
+        .iter()
+        .map(|path| {
+            let folder = format!("{root}{path}");
+            if acl_name(&folder).is_some_and(|list| has_list(&list)) {
+                nearest.clone_from(&folder);
+                Region::Own(folder)
+            } else {
+                Region::Inherited(nearest.clone())
+            }
+        })
+        .collect()
+}
+
 /// The path of the folder `path` is a member of: `a/b/` for `a/b/c` and for `a/b/c/`.
 fn parent(path: &str) -> &str {
     let trimmed = path.strip_suffix('/').unwrap_or(path);
@@ -98,7 +131,9 @@ fn parent(path: &str) -> &str {
 /// feature, never the agent asking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The list is larger than [`MAX_LIST_BYTES`] or holds more than [`MAX_LIST_TRIPLES`].
+    /// The list, or a group document it names, is larger than [`MAX_LIST_BYTES`], holds more
+    /// than [`MAX_LIST_TRIPLES`] ([`MAX_GROUP_TRIPLES`]), or takes more than
+    /// [`MAX_LIST_PARSED_BYTES`] ([`MAX_GROUP_PARSED_BYTES`]) once read.
     TooLarge { list: String },
     /// The list's Turtle does not parse.
     DoesNotParse { list: String, error: String },
@@ -184,56 +219,98 @@ pub struct Translated {
     pub groups: BTreeSet<String>,
 }
 
-fn read(
-    list: &str,
-    base: &str,
-    body: Body<'_>,
-    max_triples: usize,
-) -> Result<Vec<Triple>, Refusal> {
-    match body {
-        Body::Turtle(turtle) => Ok(parse(list, base, turtle, max_triples)?
-            .into_iter()
-            .map(Triple::from)
-            .collect()),
-        Body::Stored(triples) if triples.len() > max_triples => Err(Refusal::TooLarge {
-            list: list.to_string(),
-        }),
-        Body::Stored(triples) => Ok(triples.to_vec()),
+/// How much one list or group document may hold.
+#[derive(Clone, Copy)]
+pub(crate) struct Bound {
+    pub(crate) triples: usize,
+    pub(crate) bytes: usize,
+}
+
+pub(crate) const LIST_BOUND: Bound = Bound {
+    triples: MAX_LIST_TRIPLES,
+    bytes: MAX_LIST_PARSED_BYTES,
+};
+pub(crate) const GROUP_BOUND: Bound = Bound {
+    triples: MAX_GROUP_TRIPLES,
+    bytes: MAX_GROUP_PARSED_BYTES,
+};
+
+/// The triples read so far, kept within a [`Bound`].
+pub(crate) struct Bounded {
+    bound: Bound,
+    bytes: usize,
+    pub(crate) triples: Vec<Triple>,
+}
+
+impl Bounded {
+    pub(crate) fn new(bound: Bound) -> Self {
+        Self {
+            bound,
+            bytes: 0,
+            triples: Vec::new(),
+        }
+    }
+
+    /// Keep `triple`; `false` once the bound is passed, and nothing more should be read.
+    pub(crate) fn push(&mut self, triple: Triple) -> bool {
+        self.bytes = self.bytes.saturating_add(triple_cost(&triple));
+        self.triples.push(triple);
+        self.triples.len() <= self.bound.triples && self.bytes <= self.bound.bytes
     }
 }
 
-fn parse(list: &str, base: &str, turtle: &[u8], max_triples: usize) -> Result<Vec<Quad>, Refusal> {
-    if turtle.len() > MAX_LIST_BYTES {
-        return Err(Refusal::TooLarge {
-            list: list.to_string(),
-        });
-    }
-    ikigai_rdf::check_turtle_nesting(&String::from_utf8_lossy(turtle), "acl").map_err(|e| {
-        Refusal::DoesNotParse {
-            list: list.to_string(),
-            error: e.to_string(),
+fn read<'a>(
+    list: &str,
+    base: &str,
+    body: Body<'a>,
+    bound: Bound,
+) -> Result<Cow<'a, [Triple]>, Refusal> {
+    match body {
+        Body::Turtle(turtle) => parse(list, base, turtle, bound).map(Cow::Owned),
+        Body::Stored(triples)
+            if triples.len() > bound.triples
+                || triples
+                    .iter()
+                    .map(triple_cost)
+                    .fold(0, usize::saturating_add)
+                    > bound.bytes =>
+        {
+            Err(Refusal::TooLarge {
+                list: list.to_string(),
+            })
         }
-    })?;
+        Body::Stored(triples) => Ok(Cow::Borrowed(triples)),
+    }
+}
+
+fn parse(list: &str, base: &str, turtle: &[u8], bound: Bound) -> Result<Vec<Triple>, Refusal> {
+    let too_large = || Refusal::TooLarge {
+        list: list.to_string(),
+    };
+    let does_not_parse = |error: String| Refusal::DoesNotParse {
+        list: list.to_string(),
+        error,
+    };
+    if turtle.len() > MAX_LIST_BYTES {
+        return Err(too_large());
+    }
+    ikigai_rdf::check_turtle_nesting(&String::from_utf8_lossy(turtle), "acl")
+        .map_err(|e| does_not_parse(e.to_string()))?;
+    // The parser resolves and keeps every declaration before it gives a triple.
+    if !declares_at_most(turtle, base, bound.bytes) {
+        return Err(too_large());
+    }
     let parser = RdfParser::from_format(RdfFormat::Turtle)
         .with_base_iri(base)
-        .map_err(|e| Refusal::DoesNotParse {
-            list: list.to_string(),
-            error: e.to_string(),
-        })?;
-    let mut quads = Vec::new();
+        .map_err(|e| does_not_parse(e.to_string()))?;
+    let mut read = Bounded::new(bound);
     for quad in parser.for_slice(turtle) {
-        let quad = quad.map_err(|e| Refusal::DoesNotParse {
-            list: list.to_string(),
-            error: e.to_string(),
-        })?;
-        quads.push(quad);
-        if quads.len() > max_triples {
-            return Err(Refusal::TooLarge {
-                list: list.to_string(),
-            });
+        let quad = quad.map_err(|e| does_not_parse(e.to_string()))?;
+        if !read.push(Triple::from(quad)) {
+            return Err(too_large());
         }
     }
-    Ok(quads)
+    Ok(read.triples)
 }
 
 fn subject_text(subject: &NamedOrBlankNode) -> String {
@@ -255,8 +332,16 @@ pub fn translate(
     agent: Agent<'_>,
     group: &dyn Fn(&str) -> Group,
 ) -> Result<Translated, Refusal> {
+    translate_with(list, agent, &mut Groups::new(agent, group))
+}
+
+fn translate_with(
+    list: &List<'_>,
+    agent: Agent<'_>,
+    groups: &mut Groups<'_>,
+) -> Result<Translated, Refusal> {
     let list_name = acl_name(list.subject).unwrap_or_else(|| format!("{ACL_PREFIX}?"));
-    let quads = read(&list_name, list.subject_iri, list.body, MAX_LIST_TRIPLES)?;
+    let triples = read(&list_name, list.subject_iri, list.body, LIST_BOUND)?;
     let refuse = |authorization: &str, feature: &str| Refusal::Feature {
         list: list_name.clone(),
         authorization: authorization.to_string(),
@@ -265,37 +350,42 @@ pub fn translate(
 
     // An authorization is a subject typed acl:Authorization. A subject that uses an acl:
     // predicate without that type is not understood, and refused.
-    let authorizations: Vec<NamedOrBlankNode> = {
-        let mut typed: Vec<NamedOrBlankNode> = Vec::new();
-        for quad in &quads {
-            if quad.predicate.as_str() == RDF_TYPE
-                && iri(&quad.object) == Some(&format!("{ACL}Authorization"))
-                && !typed.contains(&quad.subject)
-            {
-                typed.push(quad.subject.clone());
+    let mut authorizations: Vec<&NamedOrBlankNode> = Vec::new();
+    let mut about: HashMap<&NamedOrBlankNode, Vec<&Triple>> = HashMap::new();
+    for triple in triples.iter() {
+        if triple.predicate.as_str() == RDF_TYPE
+            && iri(&triple.object) == Some(AUTHORIZATION)
+            && !about.contains_key(&triple.subject)
+        {
+            if authorizations.len() == MAX_AUTHORIZATIONS_PER_LIST {
+                return Err(Refusal::TooManyAuthorizations { list: list_name });
             }
+            about.insert(&triple.subject, Vec::new());
+            authorizations.push(&triple.subject);
         }
-        for quad in &quads {
-            if quad.predicate.as_str().starts_with(ACL) && !typed.contains(&quad.subject) {
+    }
+    for triple in triples.iter() {
+        if !triple.predicate.as_str().starts_with(ACL) {
+            continue;
+        }
+        match about.get_mut(&triple.subject) {
+            Some(properties) => properties.push(triple),
+            None => {
                 return Err(refuse(
-                    &subject_text(&quad.subject),
+                    &subject_text(&triple.subject),
                     "an acl: property outside an acl:Authorization",
-                ));
+                ))
             }
         }
-        typed
-    };
-    if authorizations.len() > MAX_AUTHORIZATIONS_PER_LIST {
-        return Err(Refusal::TooManyAuthorizations { list: list_name });
     }
 
     let mut out = Translated::default();
-    for auth in &authorizations {
+    for auth in authorizations {
         let name = subject_text(auth);
         let mut matches = false;
         let mut modes = Vec::new();
         let mut regions = Vec::new();
-        for quad in quads.iter().filter(|q| &q.subject == auth) {
+        for quad in &about[auth] {
             let predicate = quad.predicate.as_str();
             let Some(local) = predicate.strip_prefix(ACL) else {
                 continue;
@@ -314,27 +404,12 @@ pub fn translate(
                 },
                 "agentGroup" => {
                     let at = iri(&quad.object).ok_or_else(|| refuse(&name, "acl:agentGroup"))?;
-                    match group(at) {
-                        found @ (Group::SamePod { .. } | Group::Stored { .. }) => {
-                            let (doc, members) = match &found {
-                                Group::SamePod { name, turtle } => (
-                                    name.clone(),
-                                    members(&list_name, at, name, Body::Turtle(turtle))?,
-                                ),
-                                Group::Stored { name, triples } => (
-                                    name.clone(),
-                                    members(&list_name, at, name, Body::Stored(triples))?,
-                                ),
-                                Group::Elsewhere => unreachable!(),
-                            };
+                    match groups.has(&list_name, at)? {
+                        Some((doc, member)) => {
                             out.groups.insert(doc);
-                            if let Agent::WebId(webid) = agent {
-                                matches |= members.contains(webid);
-                            }
+                            matches |= member;
                         }
-                        Group::Elsewhere => {
-                            return Err(refuse(&name, "acl:agentGroup in another pod"))
-                        }
+                        None => return Err(refuse(&name, "acl:agentGroup in another pod")),
                     }
                 }
                 "accessTo" | "default" => {
@@ -345,7 +420,7 @@ pub fn translate(
                             &format!("acl:{local} naming another resource"),
                         ));
                     }
-                    let folder = list.subject.ends_with(":path:") || list.subject.ends_with('/');
+                    let folder = crate::document::containment_name(list.subject).is_some();
                     if local == "default" && !folder {
                         return Err(refuse(
                             &name,
@@ -386,32 +461,83 @@ pub fn translate(
     Ok(out)
 }
 
-/// A group document's members (`vcard:hasMember` of the group's own IRI), bounded.
-fn members(
-    list: &str,
-    group_iri: &str,
-    doc: &str,
-    body: Body<'_>,
-) -> Result<HashSet<String>, Refusal> {
-    let base = group_iri.split('#').next().unwrap_or(group_iri);
-    let quads = read(doc, base, body, MAX_GROUP_TRIPLES)?;
-    let mut out = HashSet::new();
-    for quad in quads {
-        if quad.predicate.as_str() == VCARD_HAS_MEMBER
-            && matches!(&quad.subject, NamedOrBlankNode::NamedNode(n) if n.as_str() == group_iri)
-        {
-            if let Some(member) = iri(&quad.object) {
-                out.insert(member.to_string());
-                if out.len() > MAX_GROUP_MEMBERS {
-                    return Err(Refusal::TooManyMembers {
-                        list: list.to_string(),
-                        group: group_iri.to_string(),
-                    });
-                }
-            }
+/// The groups one composition has read, each document once however many lists, authorizations
+/// and fragments name it: a list may name 4096 groups, a group may hold 16384 triples, and a
+/// pod may hold 1024 lists.
+struct Groups<'a> {
+    agent: Agent<'a>,
+    group: &'a dyn Fn(&str) -> Group,
+    /// By the document's address; `None` for one that is not in this pod.
+    read: HashMap<String, Option<GroupDocument>>,
+}
+
+struct GroupDocument {
+    name: String,
+    /// How many members each group in the document has, and whether the agent is one.
+    groups: HashMap<String, (usize, bool)>,
+}
+
+impl<'a> Groups<'a> {
+    fn new(agent: Agent<'a>, group: &'a dyn Fn(&str) -> Group) -> Self {
+        Self {
+            agent,
+            group,
+            read: HashMap::new(),
         }
     }
-    Ok(out)
+
+    /// The document the group `at` is in and whether the agent is a member (`vcard:hasMember`
+    /// of the group's own IRI); `None` for a group that is not in this pod.
+    fn has(&mut self, list: &str, at: &str) -> Result<Option<(String, bool)>, Refusal> {
+        let address = at.split('#').next().unwrap_or(at);
+        if !self.read.contains_key(address) {
+            let read = self.load(at, address)?;
+            self.read.insert(address.to_string(), read);
+        }
+        let Some(document) = &self.read[address] else {
+            return Ok(None);
+        };
+        let (members, member) = document.groups.get(at).copied().unwrap_or_default();
+        if members > MAX_GROUP_MEMBERS {
+            return Err(Refusal::TooManyMembers {
+                list: list.to_string(),
+                group: at.to_string(),
+            });
+        }
+        Ok(Some((document.name.clone(), member)))
+    }
+
+    fn load(&self, at: &str, address: &str) -> Result<Option<GroupDocument>, Refusal> {
+        let found = (self.group)(at);
+        let (name, body) = match &found {
+            Group::SamePod { name, turtle } => (name, Body::Turtle(turtle)),
+            Group::Stored { name, triples } => (name, Body::Stored(triples)),
+            Group::Elsewhere => return Ok(None),
+        };
+        let triples = read(name, address, body, GROUP_BOUND)?;
+        let mut members: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for triple in triples.iter() {
+            if triple.predicate.as_str() != VCARD_HAS_MEMBER {
+                continue;
+            }
+            if let (NamedOrBlankNode::NamedNode(group), Some(member)) =
+                (&triple.subject, iri(&triple.object))
+            {
+                members.entry(group.as_str()).or_default().insert(member);
+            }
+        }
+        let groups = members
+            .into_iter()
+            .map(|(group, members)| {
+                let member = matches!(self.agent, Agent::WebId(webid) if members.contains(webid));
+                (group.to_string(), (members.len(), member))
+            })
+            .collect();
+        Ok(Some(GroupDocument {
+            name: name.clone(),
+            groups,
+        }))
+    }
 }
 
 /// The grant composition for one agent of one pod: the scopes every list grants, the names it
@@ -428,6 +554,9 @@ pub struct Grant {
 /// Translate every list of `pod` for `agent`. One list that is refused gives nobody anything
 /// in the pod; then, if `owner`, Control on every region of the pod is added after the
 /// narrowing, whatever the lists say. It gives neither Read nor Write.
+///
+/// `owner` is for a verified WebID that the storage record names; it is ignored for
+/// [`Agent::Public`].
 pub fn compose(
     pod: &str,
     lists: &[List<'_>],
@@ -435,40 +564,90 @@ pub fn compose(
     owner: bool,
     group: &dyn Fn(&str) -> Group,
 ) -> Grant {
-    let mut grant = Grant::default();
-    grant.depends_on.insert(crate::document::acl_thread(pod));
-    let result = if lists.len() > MAX_LISTS_PER_POD {
-        Err(Refusal::TooManyLists {
-            pod: pod.to_string(),
-        })
-    } else {
-        lists.iter().try_for_each(|list| {
-            let translated = translate(list, agent, group)?;
-            grant.scopes.extend(translated.scopes);
-            grant.depends_on.extend(translated.groups);
-            Ok(())
-        })
-    };
-    if let Err(refusal) = result {
-        grant.scopes.clear();
-        grant.refused = Some(refusal);
+    let mut composition = Composition::new(pod, agent, group);
+    if lists.len() > MAX_LISTS_PER_POD {
+        composition.too_many_lists();
     }
-    if owner {
-        grant.scopes.extend(owner_control(pod, lists));
+    for list in lists {
+        if !composition.add(list) {
+            break;
+        }
     }
-    grant
+    composition.finish(owner, lists.iter().map(|list| list.subject))
+}
+
+/// [`compose`], one list at a time, so that a pod's lists are never all in memory at once.
+pub(crate) struct Composition<'a> {
+    pod: &'a str,
+    agent: Agent<'a>,
+    groups: Groups<'a>,
+    grant: Grant,
+}
+
+impl<'a> Composition<'a> {
+    pub(crate) fn new(pod: &'a str, agent: Agent<'a>, group: &'a dyn Fn(&str) -> Group) -> Self {
+        let mut grant = Grant::default();
+        grant.depends_on.insert(crate::document::acl_thread(pod));
+        Self {
+            pod,
+            agent,
+            groups: Groups::new(agent, group),
+            grant,
+        }
+    }
+
+    pub(crate) fn too_many_lists(&mut self) {
+        self.grant.refused = Some(Refusal::TooManyLists {
+            pod: self.pod.to_string(),
+        });
+    }
+
+    /// Add what `list` grants; `false` once the composition is refused, and no other list
+    /// can change it.
+    pub(crate) fn add(&mut self, list: &List<'_>) -> bool {
+        if self.grant.refused.is_some() {
+            return false;
+        }
+        match translate_with(list, self.agent, &mut self.groups) {
+            Ok(translated) => {
+                self.grant.scopes.extend(translated.scopes);
+                self.grant.depends_on.extend(translated.groups);
+            }
+            Err(refusal) => self.grant.refused = Some(refusal),
+        }
+        self.grant.refused.is_none()
+    }
+
+    /// The grant; `subjects` names what every list of the pod governs, each of them, also
+    /// past [`MAX_LISTS_PER_POD`].
+    pub(crate) fn finish<'s>(
+        mut self,
+        owner: bool,
+        subjects: impl Iterator<Item = &'s str>,
+    ) -> Grant {
+        if self.grant.refused.is_some() {
+            self.grant.scopes.clear();
+        }
+        if owner && self.agent != Agent::Public {
+            self.grant.scopes.extend(control_on(self.pod, subjects));
+        }
+        self.grant
+    }
 }
 
 /// Control on every region of `pod`: `own:` and `inherited:` for the root and for each
 /// subject that has a list. Every resource's governing region is one of these.
 pub fn owner_control(pod: &str, lists: &[List<'_>]) -> BTreeSet<String> {
-    let root = format!("{DOCUMENT_PREFIX}{pod}:path:");
-    std::iter::once(root.as_str())
-        .chain(lists.iter().map(|list| list.subject))
+    control_on(pod, lists.iter().map(|list| list.subject))
+}
+
+fn control_on<'s>(pod: &str, subjects: impl Iterator<Item = &'s str>) -> BTreeSet<String> {
+    std::iter::once(format!("{DOCUMENT_PREFIX}{pod}:path:"))
+        .chain(subjects.map(str::to_string))
         .flat_map(|subject| {
             [
-                Region::Own(subject.to_string()).scope(Mode::Control),
-                Region::Inherited(subject.to_string()).scope(Mode::Control),
+                Region::Own(subject.clone()).scope(Mode::Control),
+                Region::Inherited(subject).scope(Mode::Control),
             ]
         })
         .collect()
@@ -496,5 +675,28 @@ pub fn candidate_regions(pod: &str, name: &str) -> Vec<Region> {
             return out;
         }
         folder = parent(folder);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folders_above_a_document_have_the_regions_each_has_alone() {
+        let folders = ["", "a/", "a/b/", "a/b/c/", "a/b/c/d/"];
+        let name = |path: &str| format!("{DOCUMENT_PREFIX}alice:path:{path}");
+        for lists in 0..1u32 << folders.len() {
+            let has = |list: &str| {
+                folders.iter().enumerate().any(|(i, path)| {
+                    lists & (1 << i) != 0 && acl_name(&name(path)).as_deref() == Some(list)
+                })
+            };
+            let each: Vec<Region> = folders
+                .iter()
+                .map(|path| governing_region("alice", &name(path), has))
+                .collect();
+            assert_eq!(governing_regions("alice", &folders, has), each, "{lists:b}");
+        }
     }
 }

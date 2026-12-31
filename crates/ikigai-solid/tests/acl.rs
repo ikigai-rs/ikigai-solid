@@ -744,3 +744,203 @@ fn the_refusal_sentences() {
         assert_eq!(refusal.to_string(), words);
     }
 }
+
+/// What a list or a group takes once read is bounded, as well as its size and its triples.
+#[test]
+fn a_short_list_that_expands_past_its_bound_is_refused() {
+    let root = doc("");
+    let long = "x".repeat(200_000);
+    let mut used = format!("@prefix p: <urn:{long}>.\n");
+    for i in 0..1000 {
+        used.push_str(&format!("p:{i} p:a p:b.\n"));
+    }
+    let mut declared = format!("@base <https://h.example/{}/>.\n", "x".repeat(120_000));
+    for i in 0..1000 {
+        declared.push_str(&format!("@prefix a{i}: <b>.\n"));
+    }
+    let group = format!(
+        "{PREFIXES}{}",
+        authorization(
+            "g",
+            "acl:agentGroup <https://alice.example/g#it>",
+            BASE,
+            "acl:Read"
+        )
+    );
+    for body in [&used, &declared] {
+        assert!(body.len() <= MAX_LIST_BYTES);
+        assert!(matches!(
+            translate(&list(&root, BASE, body), Agent::WebId(BOB), &no_groups),
+            Err(Refusal::TooLarge { .. })
+        ));
+        let lookup = |_: &str| Group::SamePod {
+            name: doc("g"),
+            turtle: body.clone().into_bytes(),
+        };
+        assert!(matches!(
+            translate(&list(&root, BASE, &group), Agent::WebId(BOB), &lookup),
+            Err(Refusal::TooLarge { .. })
+        ));
+    }
+}
+
+/// A group document is read once for a composition, however many lists, authorizations and
+/// fragments name it.
+#[test]
+fn a_group_document_is_read_once() {
+    let read = std::cell::Cell::new(0);
+    let lookup = |_: &str| {
+        read.set(read.get() + 1);
+        Group::SamePod {
+            name: doc("g"),
+            turtle: format!("<#g7> <http://www.w3.org/2006/vcard/ns#hasMember> <{BOB}>.")
+                .into_bytes(),
+        }
+    };
+    let subjects = [
+        (doc("a"), "https://alice.example/a"),
+        (doc("b"), "https://alice.example/b"),
+    ];
+    let bodies = subjects.each_ref().map(|(_, iri)| {
+        let mut body = PREFIXES.to_string();
+        for i in 0..20 {
+            let who = format!("acl:agentGroup <https://alice.example/g#g{i}>");
+            body.push_str(&authorization(&format!("a{i}"), &who, iri, "acl:Read"));
+        }
+        body
+    });
+    let lists: Vec<List<'_>> = subjects
+        .iter()
+        .zip(&bodies)
+        .map(|((subject, iri), body)| list(subject, iri, body))
+        .collect();
+    let bob = compose("alice", &lists, Agent::WebId(BOB), false, &lookup);
+    assert_eq!(bob.scopes.len(), 2, "{:?}", bob.refused);
+    assert_eq!(read.get(), 1);
+}
+
+/// Nobody signed in is never the owner, whatever the caller of the composition says.
+#[test]
+fn the_public_is_never_the_owner() {
+    let grant = compose("alice", &[], Agent::Public, true, &no_groups);
+    assert!(grant.scopes.is_empty(), "{:?}", grant.scopes);
+}
+
+/// What one list grants bob, or the words it is refused with, for lists written to be misread.
+#[test]
+fn a_list_written_to_be_misread_grants_nothing_more() {
+    let notes = doc("notes/");
+    let iri = "https://alice.example/notes/";
+    let own = |mode| Region::Own(notes.clone()).scope(mode);
+    let inherited = |mode| Region::Inherited(notes.clone()).scope(mode);
+    let grants = |body: &str| {
+        let body = format!("{PREFIXES}{body}");
+        translate(&list(&notes, iri, &body), Agent::WebId(BOB), &no_groups)
+            .map(|t| t.scopes.into_iter().collect::<Vec<_>>())
+            .map_err(|e| e.to_string())
+    };
+    let bob = format!("acl:agent <{BOB}>");
+    // A relative address, a list's own base, and a blank node are what they resolve to.
+    for body in [
+        format!("<#a> a acl:Authorization; {bob}; acl:accessTo <./>; acl:mode acl:Read."),
+        format!("@base <https://alice.example/>. <#a> a acl:Authorization; {bob}; acl:accessTo <notes/>; acl:mode acl:Read."),
+        format!("[] a acl:Authorization; {bob}; acl:accessTo <./>; acl:mode acl:Read."),
+        format!("<#a> a acl:Authorization; {bob}, <{CAROL}>; acl:accessTo <./>; acl:mode acl:Read, acl:Read."),
+    ] {
+        assert_eq!(grants(&body), Ok(vec![own(Mode::Read)]), "{body}");
+    }
+    // `acl:default` is not the folder itself, and `acl:accessTo` is not what is in it.
+    assert_eq!(
+        grants(&format!(
+            "<#a> a acl:Authorization; {bob}; acl:default <./>; acl:mode acl:Read."
+        )),
+        Ok(vec![inherited(Mode::Read)])
+    );
+    // Control is Control alone.
+    assert_eq!(
+        grants(&format!(
+            "<#a> a acl:Authorization; {bob}; acl:accessTo <./>; acl:mode acl:Control."
+        )),
+        Ok(vec![own(Mode::Control)])
+    );
+    // Two authorizations are never joined into one.
+    assert_eq!(
+        grants(&format!(
+            "<#a> a acl:Authorization; {bob}; acl:mode acl:Write. \
+             <#b> a acl:Authorization; acl:agent <{CAROL}>; acl:accessTo <./>; acl:mode acl:Write."
+        )),
+        Ok(vec![])
+    );
+    // Someone else's WebID, however like bob's.
+    for other in [
+        "https://bob.example/profile/card",
+        "https://bob.example/profile/card#ME",
+        "https://bob.example/profile/card#me2",
+        "https://BOB.example/profile/card#me",
+        "https://bob.example:443/profile/card#me",
+        "https://bob.example/profile/c%61rd#me",
+        "http://bob.example/profile/card#me",
+    ] {
+        let body = format!(
+            "<#a> a acl:Authorization; acl:agent <{other}>; acl:accessTo <./>; acl:mode acl:Read."
+        );
+        assert_eq!(grants(&body), Ok(vec![]), "{other}");
+    }
+    // Refused, never read as something near it.
+    for (body, feature) in [
+        (format!("<#a> {bob}; acl:accessTo <./>; acl:mode acl:Read."), "outside an acl:Authorization"),
+        (format!("<#a> a foaf:Authorization; {bob}; acl:accessTo <./>; acl:mode acl:Read."), "outside an acl:Authorization"),
+        (format!("<#a> a acl:Authorization; acl:agent \"{BOB}\"; acl:accessTo <./>; acl:mode acl:Read."), "acl:agent"),
+        (format!("<#a> a acl:Authorization; acl:agent []; {bob}; acl:accessTo <./>; acl:mode acl:Read."), "acl:agent"),
+        (format!("<#a> a acl:Authorization; {bob}; acl:accessTo <../>; acl:mode acl:Read."), "acl:accessTo naming another resource"),
+        (format!("<#a> a acl:Authorization; {bob}; acl:accessTo <./>, <https://bob.example/>; acl:mode acl:Read."), "acl:accessTo naming another resource"),
+        (format!("<#a> a acl:Authorization; {bob}; acl:default <../>; acl:mode acl:Read."), "acl:default naming another resource"),
+        (format!("<#a> a acl:Authorization; {bob}; acl:accessTo <https://alice.example/notes>; acl:mode acl:Read."), "acl:accessTo naming another resource"),
+        (format!("@base <https://bob.example/>. <#a> a acl:Authorization; {bob}; acl:accessTo <notes/>; acl:mode acl:Read."), "acl:accessTo naming another resource"),
+        (format!("<#a> a acl:Authorization; {bob}; acl:accessTo <./>; acl:mode acl:Read. <#b> a acl:Authorization; acl:origin <https://app.example>."), "acl:origin"),
+    ] {
+        let refused = grants(&body).unwrap_err();
+        assert!(refused.contains(feature), "{body}: {refused}");
+    }
+}
+
+/// Only the group a list names counts: another group in the same document, a member that is
+/// itself a group, and a literal are nobody.
+#[test]
+fn only_the_members_of_the_group_named_are_members() {
+    let root = doc("");
+    let body = format!(
+        "{PREFIXES}{}",
+        authorization(
+            "g",
+            "acl:agentGroup <https://alice.example/g#it>",
+            BASE,
+            "acl:Read"
+        )
+    );
+    for (members, member) in [
+        (format!("<#it> v:hasMember <{BOB}>."), true),
+        (
+            format!("@base <https://other.example/>. <#it> v:hasMember <{BOB}>."),
+            false,
+        ),
+        (format!("<#other> v:hasMember <{BOB}>."), false),
+        (format!("<> v:hasMember <{BOB}>."), false),
+        (
+            format!("<#it> v:hasMember <#it>, <#other>. <#other> v:hasMember <{BOB}>."),
+            false,
+        ),
+        (format!("<#it> v:hasMember \"{BOB}\"."), false),
+        (format!("<#it> v:member <{BOB}>."), false),
+    ] {
+        let lookup = |_: &str| Group::SamePod {
+            name: doc("g"),
+            turtle: format!("@prefix v: <http://www.w3.org/2006/vcard/ns#>. {members}")
+                .into_bytes(),
+        };
+        let got = translate(&list(&root, BASE, &body), Agent::WebId(BOB), &lookup).unwrap();
+        assert_eq!(!got.scopes.is_empty(), member, "{members}");
+        let public = translate(&list(&root, BASE, &body), Agent::Public, &lookup).unwrap();
+        assert!(public.scopes.is_empty());
+    }
+}

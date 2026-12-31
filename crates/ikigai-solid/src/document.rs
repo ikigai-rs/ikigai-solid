@@ -35,7 +35,9 @@
 //! resource with its own access list is governed by it, any other by the nearest folder above
 //! it with one, else by the root ([`crate::acl::governing_region`], ledger #5432). Each check
 //! first runs before any store is opened, on every region that could govern the name, and then
-//! on the exact one once the store says which lists it holds. Write includes Append.
+//! on the exact one once the store says which lists it holds. A write or a delete is checked
+//! once more with the pod's lock held, since a body may take minutes to arrive and a list may
+//! go meanwhile. Write includes Append.
 //!
 //! | Verb | Needs |
 //! |---|---|
@@ -75,8 +77,8 @@ use ikigai_core::{
 };
 use ikigai_store::{DurableStore, QuadIter, SharedWriter, StorageError, Store, Transaction};
 use oxrdf::{
-    GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNodeRef, Quad, Term,
-    Triple,
+    GraphName, GraphNameRef, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode,
+    NamedOrBlankNodeRef, Quad, Term, Triple,
 };
 use oxrdfio::{RdfFormat, RdfParser};
 
@@ -262,21 +264,27 @@ impl Region {
 /// root's ([`crate::acl::governing_region`]). A list is held when its name has a last write's
 /// time in the store's default graph, as a document's does.
 fn governing_region(store: &Store, pod: &str, name: &str) -> Result<Region> {
+    with_lists(store, |has_list| {
+        crate::acl::governing_region(pod, name, has_list)
+    })
+}
+
+/// What `decide` answers, given whether `store` holds a list; refused when a lookup fails.
+fn with_lists<T>(
+    store: &Store,
+    decide: impl FnOnce(&mut dyn FnMut(&str) -> bool) -> T,
+) -> Result<T> {
     let mut failed = None;
-    let region = crate::acl::governing_region(pod, name, |list| {
-        match exists_in(store, list) {
-            Ok(held) => held,
-            Err(e) => {
-                failed.get_or_insert(e);
-                // A list that cannot be looked up is taken as held: the region it would
-                // govern is the narrower one, and the request fails below anyway.
-                true
-            }
-        }
+    let decided = decide(&mut |list| {
+        exists_in(store, list).unwrap_or_else(|error| {
+            // Whatever is decided then is not used: the request fails below.
+            failed.get_or_insert(error);
+            true
+        })
     });
     match failed {
-        Some(e) => Err(storage(e)),
-        None => Ok(region),
+        Some(error) => Err(storage(error)),
+        None => Ok(decided),
     }
 }
 
@@ -364,9 +372,57 @@ struct PodStore {
     /// what changed under its first read: a write may hold it for seconds, and a reader waiting
     /// here holds a thread that every other pod's requests need.
     lock: Mutex<()>,
+    /// The grant compositions worked out from this store ([`Documents::grant`]). They go with
+    /// it when it is closed, since anything may change its files then.
+    grants: Mutex<Grants>,
+}
+
+/// The most scopes the kept grant compositions of one pod may hold in all, each grant counting
+/// one more. Anyone who can sign in gets a composition of their own, so nothing else bounds
+/// them; past it they are all forgotten and worked out again as they are asked for.
+pub const MAX_KEPT_GRANT_SCOPES: usize = 1 << 16;
+
+#[derive(Default)]
+struct Grants {
+    /// Moves with every write and delete in the pod.
+    writes: u64,
+    kept: HashMap<String, crate::acl::Grant>,
+    scopes: usize,
 }
 
 impl PodStore {
+    fn grants(&self) -> std::sync::MutexGuard<'_, Grants> {
+        self.grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Forget every grant composition, after a write or delete in the pod was committed.
+    fn forget_grants(&self) {
+        let mut grants = self.grants();
+        *grants = Grants {
+            writes: grants.writes.wrapping_add(1),
+            ..Grants::default()
+        };
+    }
+
+    /// Keep `grant`, worked out from what the store held after `writes` writes, unless there
+    /// has been another since: it may hold what that one took away.
+    fn keep_grant(&self, writes: u64, key: String, grant: &crate::acl::Grant) {
+        let mut grants = self.grants();
+        if grants.writes != writes {
+            return;
+        }
+        let scopes = grant.scopes.len() + 1;
+        if grants.scopes.saturating_add(scopes) > MAX_KEPT_GRANT_SCOPES {
+            grants.kept.clear();
+            grants.scopes = 0;
+        }
+        if scopes <= MAX_KEPT_GRANT_SCOPES && grants.kept.insert(key, grant.clone()).is_none() {
+            grants.scopes += scopes;
+        }
+    }
+
     fn handle(&self) -> &Arc<Store> {
         self.writer.store()
     }
@@ -415,8 +471,6 @@ struct Inner {
     limits: Limits,
     open: Mutex<HashMap<String, Slot>>,
     cuts: std::sync::RwLock<Vec<Cut>>,
-    /// Each pod's grant compositions, by pod and then by grant name ([`Documents::grant`]).
-    grants: Mutex<HashMap<String, HashMap<String, crate::acl::Grant>>>,
 }
 
 /// The document mount: a pod's RDF documents, one store per pod. `Clone` shares the stores.
@@ -458,7 +512,6 @@ impl Documents {
                 limits,
                 open: Mutex::new(HashMap::new()),
                 cuts: std::sync::RwLock::new(Vec::new()),
-                grants: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -538,16 +591,16 @@ impl Documents {
     /// every access list of `pod`, read from its store, translated for `agent`, with the owner's
     /// Control when `owner` ([`crate::acl::compose`]). Not served as a resource yet: the door
     /// calls this, and only for the agent it verified, since it states what that person may
-    /// reach. Cached until any write or delete in the pod: it depends on
-    /// `urn:solid:acl:pod:{pod}` and on each group document it read, and a write may change
-    /// either.
+    /// reach. Kept until any write or delete in the pod, and no longer than the pod's store is
+    /// open: it depends on `urn:solid:acl:pod:{pod}` and on each group document it read, and a
+    /// write may change either.
     pub fn grant(
         &self,
         pod: &str,
         agent: crate::acl::Agent<'_>,
         owner: bool,
     ) -> Result<crate::acl::Grant> {
-        use crate::acl::{compose, grant_name, Body, Group, List};
+        use crate::acl::{compose, grant_name, Body, Composition, Group, List};
         let root = format!("{DOCUMENT_PREFIX}{pod}:path:");
         let not_served = || Error::NotFound(format!("{root} names no pod this server serves"));
         self.inner.map.url(&root).ok_or_else(not_served)?;
@@ -556,65 +609,69 @@ impl Documents {
             return self.grant(pod, crate::acl::Agent::Public, false);
         };
         let key = format!("{name}{}", if owner { ":owner" } else { "" });
-        if let Some(grant) = self.cached_grant(pod, &key) {
-            return Ok(grant);
+        if !self.inner.root.join(pod_directory(pod)?).exists() {
+            return Ok(compose(pod, &[], agent, owner, &|_| Group::Elsewhere));
         }
-        let grant = if !self.inner.root.join(pod_directory(pod)?).exists() {
-            compose(pod, &[], agent, owner, &|_| Group::Elsewhere)
-        } else {
-            let store = self.pod(pod)?;
-            let store = store.handle();
-            let lists = stored_lists(store, pod)?;
-            let addresses: Vec<(String, String, Vec<Triple>)> = lists
-                .into_iter()
-                .map(|(subject, triples)| {
-                    // A subject the map does not serve has no address its list could name:
-                    // its list then names another resource, and is refused.
-                    let iri = self.inner.map.url(&subject).unwrap_or_default();
-                    (subject, iri, triples)
-                })
-                .collect();
-            let lists: Vec<List<'_>> = addresses
-                .iter()
-                .map(|(subject, iri, triples)| List {
-                    subject,
-                    subject_iri: iri,
-                    body: Body::Stored(triples),
-                })
-                .collect();
-            let group = |at: &str| -> Group {
-                let address = at.split('#').next().unwrap_or(at);
-                match self.inner.map.name(address) {
-                    Some(name) if name.starts_with(&root) => {
-                        match graph_triples(store, &name, crate::acl::MAX_GROUP_TRIPLES) {
-                            Ok(triples) => Group::Stored { name, triples },
-                            // A group that cannot be read is refused, as one elsewhere is.
-                            Err(_) => Group::Elsewhere,
+        let pod_store = self.pod(pod)?;
+        let writes = {
+            let grants = pod_store.grants();
+            if let Some(grant) = grants.kept.get(&key) {
+                return Ok(grant.clone());
+            }
+            grants.writes
+        };
+        let store = pod_store.handle();
+        // A group document that does not read is the store's failure, not a reason to refuse
+        // the pod's lists: the request fails, and nothing is kept.
+        let failed = std::cell::RefCell::new(None);
+        let group = |at: &str| -> Group {
+            let address = at.split('#').next().unwrap_or(at);
+            match self.inner.map.name(address) {
+                Some(name) if name.starts_with(&root) => {
+                    match graph_triples(store, &name, crate::acl::GROUP_BOUND) {
+                        Ok(triples) => Group::Stored { name, triples },
+                        Err(error) => {
+                            failed.borrow_mut().get_or_insert(error);
+                            Group::Elsewhere
                         }
                     }
-                    _ => Group::Elsewhere,
                 }
-            };
-            compose(pod, &lists, agent, owner, &group)
+                _ => Group::Elsewhere,
+            }
         };
-        self.inner
-            .grants
-            .lock()
-            .expect("grants lock")
-            .entry(pod.to_string())
-            .or_default()
-            .insert(key, grant.clone());
+        // The owner's Control is on every list there is, so only the owner's grant needs the
+        // names of those past the bound.
+        let most = if owner {
+            usize::MAX
+        } else {
+            crate::acl::MAX_LISTS_PER_POD + 1
+        };
+        let subjects = list_subjects(store, pod, most)?;
+        let mut composition = Composition::new(pod, agent, &group);
+        if subjects.len() > crate::acl::MAX_LISTS_PER_POD {
+            composition.too_many_lists();
+        } else {
+            for subject in &subjects {
+                let list = acl_name(subject).expect("a document's name has an access list");
+                let triples = graph_triples(store, &list, crate::acl::LIST_BOUND)?;
+                // A subject the map does not serve has no address its list could name: its
+                // list then names another resource, and is refused.
+                let iri = self.inner.map.url(subject).unwrap_or_default();
+                if !composition.add(&List {
+                    subject,
+                    subject_iri: &iri,
+                    body: Body::Stored(&triples),
+                }) {
+                    break;
+                }
+            }
+        }
+        let grant = composition.finish(owner, subjects.iter().map(String::as_str));
+        if let Some(error) = failed.take() {
+            return Err(error);
+        }
+        pod_store.keep_grant(writes, key, &grant);
         Ok(grant)
-    }
-
-    fn cached_grant(&self, pod: &str, key: &str) -> Option<crate::acl::Grant> {
-        let grants = self.inner.grants.lock().expect("grants lock");
-        grants.get(pod)?.get(key).cloned()
-    }
-
-    /// Forget every grant composition of `pod`, after a write or delete there.
-    fn forget_grants(&self, pod: &str) {
-        self.inner.grants.lock().expect("grants lock").remove(pod);
     }
 
     /// The region that governs `name` in `pod`. A pod with no directory yet holds no list, so
@@ -696,6 +753,7 @@ impl Documents {
             writer,
             content,
             lock: Mutex::new(()),
+            grants: Mutex::new(Grants::default()),
         });
         open.insert(
             pod.to_string(),
@@ -713,8 +771,9 @@ impl Documents {
         let target = Target::parse(name)?;
         target.require_any(capability, Mode::Read, target.graph.as_str())?;
         self.known(&target)?;
+        let region = self.region_of(&target.pod, target.graph.as_str())?;
+        target.require(capability, Mode::Read, &region)?;
         let pod = self.pod(&target.pod)?;
-        target.require(capability, Mode::Read, &target.region(pod.handle())?)?;
         Ok(modified(pod.handle(), &target.graph)?.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)))
     }
 
@@ -831,29 +890,29 @@ impl Target {
     /// Refuse unless `capability` grants `mode` on `region`. The words name the request's own
     /// target and the mode, and nothing about what the pod holds.
     fn require(&self, capability: &Capability, mode: Mode, region: &Region) -> Result<()> {
-        if permits(capability, mode, region) {
-            Ok(())
-        } else {
-            Err(Error::Denied(
-                format!(
-                    "{} needs {} access, which this request does not have",
-                    self.name,
-                    mode.word()
-                )
-                .into(),
-            ))
-        }
+        require(&self.name, capability, mode, region)
     }
 }
 
-/// The last write time of `graph`, from the pod store's default graph.
-/// Every access list `pod`'s store holds, as (its subject's document name, its triples), at
-/// most one past [`crate::acl::MAX_LISTS_PER_POD`] and each at most one triple past
-/// [`crate::acl::MAX_LIST_TRIPLES`], so the composition refuses past a bound without reading
-/// everything.
-fn stored_lists(store: &Store, pod: &str) -> Result<Vec<(String, Vec<Triple>)>> {
+/// [`Target::require`], in the words of the target named `name`.
+fn require(name: &str, capability: &Capability, mode: Mode, region: &Region) -> Result<()> {
+    if permits(capability, mode, region) {
+        Ok(())
+    } else {
+        Err(Error::Denied(
+            format!(
+                "{name} needs {} access, which this request does not have",
+                mode.word()
+            )
+            .into(),
+        ))
+    }
+}
+
+/// What each access list `pod`'s store holds governs, by its document name, at most `most`.
+fn list_subjects(store: &Store, pod: &str, most: usize) -> Result<Vec<String>> {
     let prefix = format!("{ACL_PREFIX}{pod}:path:");
-    let mut names: Vec<(String, String)> = Vec::new();
+    let mut subjects = Vec::new();
     for quad in store.quads_for_pattern(
         None,
         Some(NamedNodeRef::new_unchecked(MODIFIED)),
@@ -861,37 +920,31 @@ fn stored_lists(store: &Store, pod: &str) -> Result<Vec<(String, Vec<Triple>)>> 
         Some(GraphNameRef::DefaultGraph),
     ) {
         let quad = quad.map_err(storage)?;
-        if let oxrdf::NamedOrBlankNode::NamedNode(subject) = &quad.subject {
+        if let NamedOrBlankNode::NamedNode(subject) = &quad.subject {
             if let Some(path) = subject.as_str().strip_prefix(&prefix) {
-                names.push((subject.as_str().to_string(), path.to_string()));
-                if names.len() > crate::acl::MAX_LISTS_PER_POD {
+                subjects.push(format!("{DOCUMENT_PREFIX}{pod}:path:{path}"));
+                if subjects.len() >= most {
                     break;
                 }
             }
         }
     }
-    names
-        .into_iter()
-        .map(|(list, path)| {
-            let triples = graph_triples(store, &list, crate::acl::MAX_LIST_TRIPLES)?;
-            Ok((format!("{DOCUMENT_PREFIX}{pod}:path:{path}"), triples))
-        })
-        .collect()
+    Ok(subjects)
 }
 
-/// The triples of the named graph `name`, at most one past `max`.
-fn graph_triples(store: &Store, name: &str, max: usize) -> Result<Vec<Triple>> {
+/// The triples of the named graph `name`, at most one past `bound`.
+fn graph_triples(store: &Store, name: &str, bound: crate::acl::Bound) -> Result<Vec<Triple>> {
     let graph = NamedNodeRef::new_unchecked(name);
-    let mut out = Vec::new();
+    let mut read = crate::acl::Bounded::new(bound);
     for quad in store.quads_for_pattern(None, None, None, Some(graph.into())) {
-        out.push(Triple::from(quad.map_err(storage)?));
-        if out.len() > max {
+        if !read.push(Triple::from(quad.map_err(storage)?)) {
             break;
         }
     }
-    Ok(out)
+    Ok(read.triples)
 }
 
+/// The last write time of `graph`, from the pod store's default graph.
 fn modified(store: &Store, graph: &NamedNode) -> Result<Option<u64>> {
     let predicate = NamedNodeRef::new_unchecked(MODIFIED);
     for quad in store.quads_for_pattern(
@@ -1123,7 +1176,7 @@ fn members_in(
         Some(GraphNameRef::DefaultGraph),
     ) {
         let quad = quad?;
-        let oxrdf::NamedOrBlankNode::NamedNode(subject) = &quad.subject else {
+        let NamedOrBlankNode::NamedNode(subject) = &quad.subject else {
             continue;
         };
         if let Some(rest) = subject.as_str().strip_prefix(&prefix) {
@@ -1201,7 +1254,7 @@ fn add_missing_folders(writer: &SharedWriter, pod: &str) -> Result<usize> {
         Some(GraphNameRef::DefaultGraph),
     ) {
         let quad = quad.map_err(storage)?;
-        if let oxrdf::NamedOrBlankNode::NamedNode(subject) = &quad.subject {
+        if let NamedOrBlankNode::NamedNode(subject) = &quad.subject {
             if let Some(path) = subject.as_str().strip_prefix(&prefix) {
                 held.insert(path.to_string());
             }
@@ -1782,9 +1835,11 @@ fn read(body: &[u8], format: RdfFormat, base: &str) -> Result<Vec<Triple>> {
                     .to_string(),
             });
         }
-        cost = cost
-            .saturating_add(TRIPLE_COST)
-            .saturating_add(term_bytes(&quad));
+        cost = cost.saturating_add(TRIPLE_COST).saturating_add(term_bytes(
+            &quad.subject,
+            &quad.predicate,
+            &quad.object,
+        ));
         if cost > MAX_PARSED_BYTES {
             return Err(Error::OverBudget {
                 detail: format!(
@@ -1798,13 +1853,30 @@ fn read(body: &[u8], format: RdfFormat, base: &str) -> Result<Vec<Triple>> {
     Ok(triples)
 }
 
-/// The bytes of a quad's terms, as they are held once parsed.
-fn term_bytes(quad: &Quad) -> usize {
-    let subject = match &quad.subject {
-        oxrdf::NamedOrBlankNode::NamedNode(node) => node.as_str().len(),
-        oxrdf::NamedOrBlankNode::BlankNode(node) => node.as_str().len(),
+/// What one parsed triple takes in memory: its terms' bytes and [`TRIPLE_COST`].
+pub(crate) fn triple_cost(triple: &Triple) -> usize {
+    TRIPLE_COST.saturating_add(term_bytes(
+        &triple.subject,
+        &triple.predicate,
+        &triple.object,
+    ))
+}
+
+/// Whether a Turtle body's declarations, with `base`, could hold at most `most` bytes once
+/// resolved: [`check_declared_bytes`]'s rule, with a bound of the caller's.
+pub(crate) fn declares_at_most(turtle: &[u8], base: &str, most: usize) -> bool {
+    let declared = turtle_declarations(turtle);
+    let count = declared.count.saturating_add(1);
+    count.saturating_mul(declared.bytes.saturating_add(base.len())) <= most
+}
+
+/// The bytes of a triple's terms, as they are held once parsed.
+fn term_bytes(subject: &NamedOrBlankNode, predicate: &NamedNode, object: &Term) -> usize {
+    let subject = match subject {
+        NamedOrBlankNode::NamedNode(node) => node.as_str().len(),
+        NamedOrBlankNode::BlankNode(node) => node.as_str().len(),
     };
-    let object = match &quad.object {
+    let object = match object {
         Term::NamedNode(node) => node.as_str().len(),
         Term::BlankNode(node) => node.as_str().len(),
         Term::Literal(literal) => {
@@ -1813,9 +1885,9 @@ fn term_bytes(quad: &Quad) -> usize {
                 + literal.datatype().as_str().len()
         }
         #[allow(unreachable_patterns)]
-        _ => quad.object.to_string().len(),
+        other => other.to_string().len(),
     };
-    subject + quad.predicate.as_str().len() + object
+    subject + predicate.as_str().len() + object
 }
 
 /// A write condition, as `If-Match` or `If-None-Match` carries it.
@@ -2185,7 +2257,11 @@ impl DocumentEndpoint {
                     containment_name(target.graph.as_str()).expect("a folder's name has a list");
                 let mut answer =
                     Representation::new(ReprType::new(face), serialize(triples, face)?)
-                        .depends_on(list.as_str());
+                        .depends_on(list.as_str())
+                        // Which list governs the folder decided who may read this answer. The
+                        // kernel keeps it by capability, and a list may change what the same
+                        // capability reaches.
+                        .depends_on(acl_thread(&target.pod).as_str());
                 if !target.list {
                     answer = answer.depends_on(target.graph.as_str());
                 }
@@ -2336,12 +2412,10 @@ impl DocumentEndpoint {
         // Solid Protocol 0.11.0, section 5.3: "Servers MUST NOT allow HTTP PUT or PATCH on a
         // container to update its containment triples; if the server receives such a request,
         // it MUST respond with a 409 status code."
-        if folder.is_some()
-            && triples.iter().any(|triple| {
-                triple.predicate.as_str() == LDP_CONTAINS
-                    && matches!(&triple.subject, oxrdf::NamedOrBlankNode::NamedNode(s) if s.as_str() == base)
-            })
-        {
+        if folder.is_some() && triples.iter().any(|triple| {
+            triple.predicate.as_str() == LDP_CONTAINS
+                && matches!(&triple.subject, NamedOrBlankNode::NamedNode(s) if s.as_str() == base)
+        }) {
             return Err(Error::Conflict(format!(
                 "{} is a folder, and the server lists its members: a body may not say \
                  ldp:contains about it; nothing was written",
@@ -2432,7 +2506,6 @@ impl DocumentEndpoint {
         );
         drop(guard);
         let (created, threads) = written?;
-        self.0.forget_grants(&target.pod);
         self.0.cut(&threads);
         let verb = if created { "created" } else { "replaced" };
         Ok(ack(format!("{verb} {}", target.name)))
@@ -2455,7 +2528,6 @@ impl DocumentEndpoint {
         let written = self.write_locked(pod, inv, target, conditions, folder, new, record);
         drop(guard);
         let (created, threads) = written?;
-        self.0.forget_grants(&target.pod);
         self.0.cut(&threads);
         Ok(created)
     }
@@ -2487,15 +2559,36 @@ impl DocumentEndpoint {
         );
         // The folders above the document, from the root down, each with its region and the
         // document that would have its name without the slash.
-        let above: Vec<(NamedNode, Region, Option<String>)> = folders_above(&target.path)
+        let folders = folders_above(&target.path);
+        let regions = with_lists(pod.handle(), |has_list| {
+            crate::acl::governing_regions(&target.pod, &folders, has_list)
+        })?;
+        let above: Vec<(NamedNode, Region, Option<String>)> = folders
             .into_iter()
-            .map(|path| {
-                let folder = target.sibling(path);
-                let region = governing_region(pod.handle(), &target.pod, &folder)?;
-                let document = twin_path(path).map(|twin| target.sibling(&twin));
-                Ok((NamedNode::new_unchecked(folder), region, document))
+            .zip(regions)
+            .map(|(path, region)| {
+                let folder = NamedNode::new_unchecked(target.sibling(path));
+                (
+                    folder,
+                    region,
+                    twin_path(path).map(|twin| target.sibling(&twin)),
+                )
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        // The document's own region again: its body may have taken minutes to arrive, and a
+        // delete since then takes a list, and the access it gave, with it. A change to a list
+        // holds the pod's content lock, as this does.
+        let region = target.region(pod.handle())?;
+        let mut again = vec![if conditions.create_only {
+            Mode::Append
+        } else {
+            Mode::Write
+        }];
+        if conditions.lists_tags() {
+            again.push(Mode::Read);
+        }
+        // Refused in the words of the request's own target, never a name chosen for it.
+        let asked = inv.request.target.as_str().to_string();
         let twin = twin_path(&target.path).map(|twin| target.sibling(&twin));
         let check = Target::parse(&target.name)?;
         // The kernel cuts the name a `Sink` was sent to. An addition is sent to the folder's
@@ -2507,6 +2600,9 @@ impl DocumentEndpoint {
                     if !exists_in(txn, within.as_str())? {
                         return Err(TxError::Refused(folder_missing(within.as_str())));
                     }
+                }
+                for mode in again {
+                    require(&asked, &capability, mode, &region).map_err(TxError::Refused)?;
                 }
                 let current = current_in(txn, &graph, conditions.lists_tags(), folder.as_ref())?;
                 let creating = current.is_none();
@@ -2579,6 +2675,7 @@ impl DocumentEndpoint {
         );
         match written {
             Ok((created, old, changed)) => {
+                pod.forget_grants();
                 if let Some(old) = old.filter(|old| Some(old.as_str()) != new) {
                     pod.collect(&old);
                 }
@@ -2608,6 +2705,7 @@ impl DocumentEndpoint {
 
     fn delete(
         &self,
+        inv: &Invocation<'_>,
         target: &Target,
         conditions: Conditions,
         folder: Option<FolderView>,
@@ -2619,6 +2717,14 @@ impl DocumentEndpoint {
             acl_name(target.graph.as_str()).expect("a document's name has an access list"),
         );
         let guard = pod.lock();
+        // Checked again with the lock held, as a write's is.
+        for name in [target.graph.as_str(), parent.as_str()] {
+            let region = governing_region(pod.handle(), &target.pod, name)?;
+            target.require(inv.capability, Mode::Write, &region)?;
+        }
+        if conditions.lists_tags() {
+            target.require(inv.capability, Mode::Read, &target.region(pod.handle())?)?;
+        }
         let old = pod
             .writer
             .write(move |txn| -> std::result::Result<Vec<String>, TxError> {
@@ -2652,6 +2758,7 @@ impl DocumentEndpoint {
                 touch_in(txn, &parent)?;
                 Ok(old.into_iter().chain(old_acl).collect())
             })?;
+        pod.forget_grants();
         for old in &old {
             pod.collect(old);
         }
@@ -2662,7 +2769,6 @@ impl DocumentEndpoint {
             .collect();
         // Every cached composition of the pod's access lists is worked out again.
         threads.push(acl_thread(&target.pod));
-        self.0.forget_grants(&target.pod);
         self.0.cut(&threads);
         Ok(ack(format!("deleted {}", target.name)))
     }
@@ -2750,7 +2856,7 @@ impl DocumentEndpoint {
                 .sink(inv, &target, &base, conditions, None)
                 .await?
                 .into_body()),
-            _ => Ok(self.delete(&target, conditions, folder)?.into_body()),
+            _ => Ok(self.delete(inv, &target, conditions, folder)?.into_body()),
         }
     }
 }
@@ -2937,10 +3043,8 @@ impl ContainmentEndpoint {
             });
         }
         let base = self.0.known(&target)?;
-        {
-            let pod = self.0.pod(&target.pod)?;
-            target.require(inv.capability, Mode::Read, &target.region(pod.handle())?)?;
-        }
+        let region = self.0.region_of(&target.pod, target.graph.as_str())?;
+        target.require(inv.capability, Mode::Read, &region)?;
         let folder = FolderView {
             base,
             pod: target.pod.clone(),
@@ -3075,8 +3179,9 @@ impl AdditionEndpoint {
             inv.optional_str(ARG_TYPE)?,
             Some(LDP_CONTAINER | LDP_BASIC_CONTAINER)
         );
+        let region = self.0.region_of(&folder.pod, folder.graph.as_str())?;
+        folder.require(inv.capability, Mode::Append, &region)?;
         let pod = self.0.pod(&folder.pod)?;
-        folder.require(inv.capability, Mode::Append, &folder.region(pod.handle())?)?;
         let suffix = if container { "/" } else { "" };
         if !exists_in(pod.handle().as_ref(), folder.graph.as_str()).map_err(storage)? {
             return Err(folder_missing(folder.graph.as_str()));

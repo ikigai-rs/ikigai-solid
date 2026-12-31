@@ -1061,3 +1061,248 @@ async fn a_stored_condition_fails_the_pod_closed() {
         .all(|s| s.starts_with("urn:cap:solid:control:")));
     assert!(!owner.scopes.is_empty());
 }
+
+/// Limits under which every store is closed again by the next request, so a test can write a
+/// pod's store directly between two requests.
+fn closing() -> Limits {
+    Limits {
+        idle: Duration::ZERO,
+        ..Limits::default()
+    }
+}
+
+fn put_group(root: &Path, members: &[&str]) {
+    let triples: Vec<(&str, &str, &str)> = members
+        .iter()
+        .map(|member| {
+            (
+                "https://alice.pods.example/groups/friends#it",
+                "http://www.w3.org/2006/vcard/ns#hasMember",
+                *member,
+            )
+        })
+        .collect();
+    put_graph(root, "alice", &doc("alice", "groups/friends"), &triples);
+}
+
+/// A folder's answer is cached, and which list governs the folder decided who may read it: a
+/// list put on the folder, which cuts the pod's access-list thread, stops a caller the kernel
+/// answered before, whose capability is the same one.
+#[tokio::test]
+async fn a_cached_folder_is_checked_again_when_the_pods_lists_change() {
+    for list in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        fill(dir.path(), "alice", &["", "notes/", "notes/x"], &[]);
+        let (documents, kernel, _cuts) = wired(dir.path(), closing());
+        let caller =
+            Capability::scoped([Region::Inherited(ALICE_ROOT.to_string()).scope(Mode::Read)]);
+        let folder = doc("alice", "notes/");
+        let name = if list {
+            containment_name(&folder).unwrap()
+        } else {
+            folder.clone()
+        };
+        let read = || Request::new(Verb::Source, Iri::parse(name.clone()).unwrap());
+        assert!(kernel.issue(read(), &caller).await.is_ok());
+        documents.close_idle();
+        // What part 2's write of a list will do: store it, and cut the pod's thread.
+        fill(dir.path(), "alice", &[], &["notes/"]);
+        kernel.cut(acl_thread("alice").as_str());
+        assert!(
+            matches!(kernel.issue(read(), &caller).await, Err(Error::Denied(_))),
+            "{name} was served from the cache after its list changed"
+        );
+    }
+}
+
+/// A body may take minutes to arrive. A caller whose Write came from a document's own list
+/// has none once the document and its list are deleted, and the body then writes nothing: not
+/// over the document its owner made at that name since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_is_checked_again_when_its_body_has_arrived() {
+    for media in [TURTLE, "image/png"] {
+        let dir = tempfile::tempdir().unwrap();
+        fill(
+            dir.path(),
+            "alice",
+            &["", "notes/", "notes/a"],
+            &["notes/a"],
+        );
+        let documents = Documents::new(map(), dir.path()).unwrap();
+        let (begun, go) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
+        let slow = Slow(Arc::clone(&begun), Arc::clone(&go));
+        let space = documents
+            .space()
+            .bind(ikigai_core::Exact::new("urn:x:slow"), slow);
+        let kernel = Arc::new(Kernel::new(Arc::new(space)));
+        let name = doc("alice", "notes/a");
+        let guest = Capability::scoped([
+            Region::Own(name.clone()).scope(Mode::Write),
+            "urn:cap:x:slow".to_string(),
+        ]);
+        let write = Request::new(Verb::Sink, Iri::parse(name.clone()).unwrap()).with_arg(
+            "content",
+            ArgRef::Reference(Iri::parse("urn:x:slow").unwrap()),
+        );
+        let write = arg(write, "content-type", media);
+        let writing = Arc::clone(&kernel);
+        let writing = tokio::spawn(async move { writing.issue(write, &guest).await });
+        begun.notified().await;
+        kernel
+            .issue(
+                Request::new(Verb::Delete, Iri::parse(name.clone()).unwrap()),
+                &Capability::root(),
+            )
+            .await
+            .unwrap();
+        put(&kernel, &name, CARD).await.unwrap();
+        go.notify_one();
+        let answer = writing.await.unwrap();
+        assert!(
+            matches!(answer, Err(Error::Denied(_))),
+            "{media}: {:?}",
+            answer.map(|a| text(&a))
+        );
+        assert!(text(&get(&kernel, &name).await.unwrap()).contains("Alice"));
+    }
+}
+
+/// The owner's Control reaches every list a pod holds, also when there are too many for the
+/// pod to be translated: that pod is the one that needs its owner.
+#[tokio::test]
+async fn the_owner_can_repair_a_pod_with_too_many_lists() {
+    use ikigai_solid::acl::{Agent, MAX_LISTS_PER_POD};
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<String> = (0..MAX_LISTS_PER_POD + 200)
+        .map(|i| format!("d{i}"))
+        .collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    fill(dir.path(), "alice", &paths, &paths);
+    let (documents, _kernel, _cuts) = wired(dir.path(), Limits::default());
+    let owner = documents
+        .grant("alice", Agent::WebId("https://alice.example/#me"), true)
+        .unwrap();
+    assert!(owner.refused.is_some());
+    let without = paths
+        .iter()
+        .filter(|path| {
+            !owner
+                .scopes
+                .contains(&Region::Own(doc("alice", path)).scope(Mode::Control))
+        })
+        .count();
+    assert_eq!(without, 0, "lists the owner has no Control on");
+}
+
+/// A caller who holds a mode on a region that could govern a name, and not on the one that
+/// does, is refused before anything of a pod nobody has written to is made on disk.
+#[tokio::test]
+async fn a_refusal_makes_nothing_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, kernel, _cuts) = wired(dir.path(), Limits::default());
+    let folder = doc("alice", "notes/");
+    let guest = Capability::scoped(
+        [Mode::Read, Mode::Append].map(|mode| Region::Own(folder.clone()).scope(mode)),
+    );
+    let made = || dir.path().join("alice").exists();
+    assert!(matches!(
+        documents.last_modified(&guest, &folder),
+        Err(Error::Denied(_))
+    ));
+    assert!(!made(), "last_modified");
+    let list = Request::new(
+        Verb::Source,
+        Iri::parse(containment_name(&folder).unwrap()).unwrap(),
+    );
+    assert!(matches!(
+        kernel.issue(list, &guest).await,
+        Err(Error::Denied(_))
+    ));
+    assert!(!made(), "a folder's list");
+    let guest = Capability::scoped([
+        Region::Own(folder.clone()).scope(Mode::Append),
+        Region::Inherited(folder.clone()).scope(Mode::Append),
+    ]);
+    assert!(matches!(
+        post(&kernel, &guest, &add_to("alice", "notes/"), &[], CARD).await,
+        Err(Error::Denied(_))
+    ));
+    assert!(!made(), "an addition");
+}
+
+/// A grant worked out while a write was under way is never kept past it.
+#[test]
+fn a_grant_worked_out_during_a_write_is_not_kept() {
+    use ikigai_solid::acl::Agent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const LISTS: usize = 60;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path(), "alice", &["", "groups/"], &[]);
+    // Enough lists naming the group that working out a grant takes longer than a write.
+    for i in 0..LISTS {
+        let folder = format!("https://alice.pods.example/n{i}/");
+        let auth = format!("{folder}.acl#friends");
+        let acl = |local: &str| format!("http://www.w3.org/ns/auth/acl#{local}");
+        let triples = [
+            (
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_string(),
+                acl("Authorization"),
+            ),
+            (
+                acl("agentGroup"),
+                "https://alice.pods.example/groups/friends#it".to_string(),
+            ),
+            (acl("default"), folder.clone()),
+            (acl("mode"), acl("Read")),
+        ];
+        let triples: Vec<(&str, &str, &str)> = triples
+            .iter()
+            .map(|(p, o)| (auth.as_str(), p.as_str(), o.as_str()))
+            .collect();
+        let name = acl_name(&doc("alice", &format!("n{i}/"))).unwrap();
+        put_graph(dir.path(), "alice", &name, &triples);
+    }
+    put_group(dir.path(), &[]);
+    let (documents, kernel, _cuts) = wired(dir.path(), Limits::default());
+    let held = || {
+        let grant = documents.grant("alice", Agent::WebId(BOB_ID), false);
+        grant.unwrap().scopes.len()
+    };
+    let write = |path: &str, body: &str| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(put(&kernel, &doc("alice", path), body))
+            .unwrap();
+    };
+    let stop = AtomicBool::new(false);
+    let mut stale = 0;
+    std::thread::scope(|threads| {
+        for _ in 0..3 {
+            threads.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    held();
+                }
+            });
+        }
+        for round in 0..100u64 {
+            // Any write makes the grants be worked out again, so one is under way when the
+            // group is written, a little later each round.
+            write("other", CARD);
+            std::thread::sleep(Duration::from_micros(round * 40));
+            let member = if round % 2 == 0 { BOB_ID } else { CAROL_ID };
+            write(
+                "groups/friends",
+                &format!("<#it> <http://www.w3.org/2006/vcard/ns#hasMember> <{member}> ."),
+            );
+            // Every grant that was being worked out during the write has ended by now.
+            std::thread::sleep(Duration::from_millis(50));
+            if held() != if member == BOB_ID { LISTS } else { 0 } {
+                stale += 1;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(stale, 0, "of 100 writes left a stale grant in the cache");
+}
