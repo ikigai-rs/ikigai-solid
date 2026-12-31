@@ -221,6 +221,32 @@ DNS and certificate setup are outside the library.
   A pod's file reaches the page as plain text with every control character except the line break
   replaced by U+FFFD, so it cannot carry a terminal control sequence.
 
+**Why a pod's access lists give nobody anything** (`ikigai_solid::acl::Refusal`, ledger #5432).
+Not yet served by any host: part 1 keeps them for the storage description the owner will read.
+Each names the list and the feature, never the agent who asked. Pinned by
+`the_refusal_sentences`, `crates/ikigai-solid/tests/acl.rs`:
+
+- `the access list {list} is too large`;
+- `the access list {list} does not parse: {the parser's words}`;
+- `the access list {list} holds more than 256 authorizations`;
+- `the pod {pod} holds more than 1024 access lists`;
+- `the group {group} in the access list {list} has more than 4096 members`;
+- `the access list {list} uses {feature} in {authorization}, which this server refuses`, where
+  `{feature}` is one of `acl:origin`, `acl:condition`, `acl:agentGroup in another pod`,
+  `acl:accessTo naming another resource`, `acl:default naming another resource`,
+  `acl:default on a resource that is not a folder`, `an acl:agentClass this server does not
+  know`, `an acl: property outside an acl:Authorization`, or `acl:{name}` for any other
+  property of the `acl:` vocabulary (pinned by `what_cannot_be_honored_is_refused_by_name`).
+
+The grant composition (`Documents::grant`, not served yet) refuses a pod the map does not hold
+with `not found: urn:solid:document:pod:{pod}:path: names no pod this server serves` (pinned by
+`the_grant_composition_is_read_from_the_store_and_forgotten_on_a_write`,
+`crates/ikigai-solid/tests/addition.rs`).
+
+A refusal by a document's governing region uses the existing sentence, `{name} needs {mode}
+access, which this request does not have`, the same words whether the document exists or not
+(pinned by `a_list_in_the_store_decides_the_governing_region`, `crates/ikigai-solid/tests/addition.rs`).
+
 Still to come, each listed here with its form and its test when it arrives:
 
 - the sentences that refuse (an access rule it will not store, a sign-in it does not accept, a
@@ -252,7 +278,7 @@ and not yet served. None has been reviewed with a screen reader.
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
-| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; additions': `addition_sentences_are_plain_words`, `crates/ikigai-solid/tests/addition.rs`; run by `cargo test` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; additions': `addition_sentences_are_plain_words`, `crates/ikigai-solid/tests/addition.rs`; access lists': `the_refusal_sentences`, `crates/ikigai-solid/tests/acl.rs`; run by `cargo test` |
 | Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
 | Text faces read by a screen reader | Blocked | the document mount serves Turtle and JSON-LD faces, which are data for apps rather than text for people; no human-readable face exists yet, and no screen-reader session has been run |
 
@@ -302,6 +328,7 @@ output people read.
 - 2026-12-31: the pod-in-your-own-space demonstration's page, panel and refusals (ledger #5448).
 - 2026-12-31: an addition to a folder's answer and refusals (build item B3, part 2, ledger #5520);
   the `append` refusal is now reached and pinned.
+- 2026-12-31: why a pod's access lists give nobody anything (ledger #5432, part 1).
 
 ## References
 
