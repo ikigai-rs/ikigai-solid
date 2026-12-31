@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use oxrdf::{NamedOrBlankNode, Quad, Term};
+use oxrdf::{NamedOrBlankNode, Quad, Term, Triple};
 use oxrdfio::{RdfFormat, RdfParser};
 
 use crate::document::{acl_name, Mode, Region, ACL_PREFIX, DOCUMENT_PREFIX};
@@ -38,26 +38,19 @@ const FOAF_AGENT: &str = "http://xmlns.com/foaf/0.1/Agent";
 const VCARD_HAS_MEMBER: &str = "http://www.w3.org/2006/vcard/ns#hasMember";
 
 /// The grant composition's name for an agent of `pod`:
-/// `urn:solid:grant:pod:{pod}:agent:{webid key}`, or `…:agent:public` for nobody signed in.
-pub fn grant_name(pod: &str, agent: &Agent<'_>) -> String {
+/// `urn:solid:grant:pod:{pod}:agent:{webid key}` ([`crate::webid_key`], which holds no `:` and
+/// so is never `public`), or `…:agent:public` for nobody signed in. `None` for a WebID that has
+/// no key (not an absolute IRI, or longer than 512 bytes).
+///
+/// It states what a person may reach, so only that person and the pod's owner may read it.
+pub fn grant_name(pod: &str, agent: &Agent<'_>) -> Option<String> {
     match agent {
-        Agent::Public => format!("urn:solid:grant:pod:{pod}:agent:public"),
-        Agent::WebId(webid) => format!("urn:solid:grant:pod:{pod}:agent:{}", webid_key(webid)),
+        Agent::Public => Some(format!("urn:solid:grant:pod:{pod}:agent:public")),
+        Agent::WebId(webid) => Some(format!(
+            "urn:solid:grant:pod:{pod}:agent:{}",
+            crate::webid_key(webid)?
+        )),
     }
-}
-
-/// A WebID as one name segment: every byte outside `A-Z a-z 0-9 - _ .` percent-encoded, so it
-/// holds no `:` and cannot be `public`.
-pub fn webid_key(webid: &str) -> String {
-    let mut key = String::with_capacity(webid.len());
-    for byte in webid.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
-            key.push(byte as char);
-        } else {
-            key.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    key
 }
 
 /// Who is asking: nobody signed in, or a verified WebID.
@@ -154,11 +147,20 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// A list's or a group's content: Turtle to parse, or the triples a pod's store holds.
+#[derive(Clone, Copy, Debug)]
+pub enum Body<'a> {
+    Turtle(&'a [u8]),
+    Stored(&'a [Triple]),
+}
+
 /// What a group IRI in a list resolves to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Group {
     /// A group document in the same pod, by its document name, with its Turtle.
     SamePod { name: String, turtle: Vec<u8> },
+    /// A group document in the same pod, by its document name, with its stored triples.
+    Stored { name: String, triples: Vec<Triple> },
     /// Anything else: another origin, or a name that is not one of this pod's documents.
     Elsewhere,
 }
@@ -171,8 +173,8 @@ pub struct List<'a> {
     /// The subject's address as the list spells it, the base its Turtle is read against
     /// (for example `https://pod.example/notes/`).
     pub subject_iri: &'a str,
-    /// The list's Turtle.
-    pub turtle: &'a [u8],
+    /// The list's content.
+    pub body: Body<'a>,
 }
 
 /// What one list grants one agent, and the group documents it read.
@@ -180,6 +182,24 @@ pub struct List<'a> {
 pub struct Translated {
     pub scopes: BTreeSet<String>,
     pub groups: BTreeSet<String>,
+}
+
+fn read(
+    list: &str,
+    base: &str,
+    body: Body<'_>,
+    max_triples: usize,
+) -> Result<Vec<Triple>, Refusal> {
+    match body {
+        Body::Turtle(turtle) => Ok(parse(list, base, turtle, max_triples)?
+            .into_iter()
+            .map(Triple::from)
+            .collect()),
+        Body::Stored(triples) if triples.len() > max_triples => Err(Refusal::TooLarge {
+            list: list.to_string(),
+        }),
+        Body::Stored(triples) => Ok(triples.to_vec()),
+    }
 }
 
 fn parse(list: &str, base: &str, turtle: &[u8], max_triples: usize) -> Result<Vec<Quad>, Refusal> {
@@ -236,7 +256,7 @@ pub fn translate(
     group: &dyn Fn(&str) -> Group,
 ) -> Result<Translated, Refusal> {
     let list_name = acl_name(list.subject).unwrap_or_else(|| format!("{ACL_PREFIX}?"));
-    let quads = parse(&list_name, list.subject_iri, list.turtle, MAX_LIST_TRIPLES)?;
+    let quads = read(&list_name, list.subject_iri, list.body, MAX_LIST_TRIPLES)?;
     let refuse = |authorization: &str, feature: &str| Refusal::Feature {
         list: list_name.clone(),
         authorization: authorization.to_string(),
@@ -295,8 +315,18 @@ pub fn translate(
                 "agentGroup" => {
                     let at = iri(&quad.object).ok_or_else(|| refuse(&name, "acl:agentGroup"))?;
                     match group(at) {
-                        Group::SamePod { name: doc, turtle } => {
-                            let members = members(&list_name, at, &doc, &turtle)?;
+                        found @ (Group::SamePod { .. } | Group::Stored { .. }) => {
+                            let (doc, members) = match &found {
+                                Group::SamePod { name, turtle } => (
+                                    name.clone(),
+                                    members(&list_name, at, name, Body::Turtle(turtle))?,
+                                ),
+                                Group::Stored { name, triples } => (
+                                    name.clone(),
+                                    members(&list_name, at, name, Body::Stored(triples))?,
+                                ),
+                                Group::Elsewhere => unreachable!(),
+                            };
                             out.groups.insert(doc);
                             if let Agent::WebId(webid) = agent {
                                 matches |= members.contains(webid);
@@ -361,10 +391,10 @@ fn members(
     list: &str,
     group_iri: &str,
     doc: &str,
-    turtle: &[u8],
+    body: Body<'_>,
 ) -> Result<HashSet<String>, Refusal> {
     let base = group_iri.split('#').next().unwrap_or(group_iri);
-    let quads = parse(doc, base, turtle, MAX_GROUP_TRIPLES)?;
+    let quads = read(doc, base, body, MAX_GROUP_TRIPLES)?;
     let mut out = HashSet::new();
     for quad in quads {
         if quad.predicate.as_str() == VCARD_HAS_MEMBER

@@ -861,3 +861,203 @@ async fn a_list_in_the_store_decides_the_governing_region() {
         assert!(!a.contains("exist"), "{a}");
     }
 }
+
+const BOB_ID: &str = "https://bob.example/profile/card#me";
+const CAROL_ID: &str = "https://carol.example/profile/card#me";
+
+/// Put `triples` into `pod`'s store as the document or access list `name`, with its last
+/// write's time, as the access-list space will store a list. Nothing writes one through the
+/// server yet (ledger #5432, part 1), so this is how a test gives a pod a list.
+fn put_graph(root: &Path, pod: &str, name: &str, triples: &[(&str, &str, &str)]) {
+    let (store, _handle) =
+        ikigai_store::DurableStore::open_shared(root.join(pod).join("store")).unwrap();
+    std::fs::create_dir_all(root.join(pod).join("content")).unwrap();
+    let writer = store.shared_writer().unwrap();
+    let name = NamedNode::new(name).unwrap();
+    let triples: Vec<(String, String, String)> = triples
+        .iter()
+        .map(|(s, p, o)| (s.to_string(), p.to_string(), o.to_string()))
+        .collect();
+    writer
+        .write(move |txn| -> Result<(), ikigai_store::StorageError> {
+            txn.insert(&Quad::new(
+                name.clone(),
+                NamedNode::new_unchecked(MODIFIED),
+                Literal::new_typed_literal(
+                    "1767225600000",
+                    NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"),
+                ),
+                GraphName::DefaultGraph,
+            ));
+            for (s, p, o) in &triples {
+                txn.insert(&Quad::new(
+                    NamedNode::new_unchecked(s),
+                    NamedNode::new_unchecked(p),
+                    NamedNode::new_unchecked(o),
+                    GraphName::NamedNode(name.clone()),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn notes_list(
+    extra: &[(&'static str, &'static str, &'static str)],
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    const AUTH: &str = "https://alice.pods.example/notes/.acl#friends";
+    const NOTES: &str = "https://alice.pods.example/notes/";
+    let mut out = vec![
+        (
+            AUTH,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "http://www.w3.org/ns/auth/acl#Authorization",
+        ),
+        (
+            AUTH,
+            "http://www.w3.org/ns/auth/acl#agentGroup",
+            "https://alice.pods.example/groups/friends#it",
+        ),
+        (AUTH, "http://www.w3.org/ns/auth/acl#accessTo", NOTES),
+        (AUTH, "http://www.w3.org/ns/auth/acl#default", NOTES),
+        (
+            AUTH,
+            "http://www.w3.org/ns/auth/acl#mode",
+            "http://www.w3.org/ns/auth/acl#Read",
+        ),
+    ];
+    out.extend_from_slice(extra);
+    out
+}
+
+/// Ledger #5432, deliverable 3: the grant composition read from the pod's store, with a group
+/// in the same pod, cached until a write in the pod. WAC 1.0.0, "Access Subjects": "The object
+/// of an acl:agentGroup statement is an instance of vcard:Group, where the members of the
+/// group are specified with the vcard:hasMember predicate."
+#[tokio::test]
+async fn the_grant_composition_is_read_from_the_store_and_forgotten_on_a_write() {
+    use ikigai_solid::acl::Agent;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path(), "alice", &["notes/x", "groups/"], &[]);
+    put_graph(
+        dir.path(),
+        "alice",
+        &acl_name(&doc("alice", "notes/")).unwrap(),
+        &notes_list(&[]),
+    );
+    put_graph(
+        dir.path(),
+        "alice",
+        &doc("alice", "groups/friends"),
+        &[(
+            "https://alice.pods.example/groups/friends#it",
+            "http://www.w3.org/2006/vcard/ns#hasMember",
+            BOB_ID,
+        )],
+    );
+    let (documents, kernel, _cuts) = wired(dir.path(), Limits::default());
+    let notes_read = Region::Inherited(doc("alice", "notes/")).scope(Mode::Read);
+    let bob = documents
+        .grant("alice", Agent::WebId(BOB_ID), false)
+        .unwrap();
+    assert!(bob.refused.is_none(), "{:?}", bob.refused);
+    assert!(bob.scopes.contains(&notes_read));
+    assert!(bob.depends_on.contains(&doc("alice", "groups/friends")));
+    assert!(bob.depends_on.contains(&acl_thread("alice")));
+    assert!(documents
+        .grant("alice", Agent::WebId(CAROL_ID), false)
+        .unwrap()
+        .scopes
+        .is_empty());
+    assert!(documents
+        .grant("alice", Agent::Public, false)
+        .unwrap()
+        .scopes
+        .is_empty());
+    // A pod the map does not hold: refused in words that do not depend on what any pod holds.
+    assert_eq!(
+        documents
+            .grant("nobody", Agent::WebId(BOB_ID), false)
+            .unwrap_err()
+            .to_string(),
+        "not found: urn:solid:document:pod:nobody:path: names no pod this server serves"
+    );
+    // Bob as the owner of his own pod gets nothing in alice's from it.
+    assert!(documents
+        .grant("bob", Agent::WebId(BOB_ID), true)
+        .unwrap()
+        .scopes
+        .iter()
+        .all(|s| !s.contains("pod:alice")));
+    // The owner holds Control on every region, and no Read from the lists.
+    let alice_grant = documents
+        .grant("alice", Agent::WebId("https://alice.example/#me"), true)
+        .unwrap();
+    assert!(alice_grant
+        .scopes
+        .contains(&Region::Own(doc("alice", "notes/")).scope(Mode::Control)));
+    assert!(!alice_grant.scopes.contains(&notes_read));
+    // A write to the group in the same pod: bob's grant is worked out again, without him.
+    put(
+        &kernel,
+        &doc("alice", "groups/friends"),
+        &format!("<#it> <http://www.w3.org/2006/vcard/ns#hasMember> <{CAROL_ID}> ."),
+    )
+    .await
+    .unwrap();
+    assert!(!documents
+        .grant("alice", Agent::WebId(BOB_ID), false)
+        .unwrap()
+        .scopes
+        .contains(&notes_read));
+    assert!(documents
+        .grant("alice", Agent::WebId(CAROL_ID), false)
+        .unwrap()
+        .scopes
+        .contains(&notes_read));
+}
+
+/// Ledger #5432, deliverable 4: a stored list with any `acl:condition` gives nobody anything
+/// in the pod, until part 3 honors two kinds of condition; the owner keeps Control.
+#[tokio::test]
+async fn a_stored_condition_fails_the_pod_closed() {
+    use ikigai_solid::acl::Agent;
+    let dir = tempfile::tempdir().unwrap();
+    fill(dir.path(), "alice", &["notes/x"], &[]);
+    put_graph(
+        dir.path(),
+        "alice",
+        &acl_name(&doc("alice", "notes/")).unwrap(),
+        &notes_list(&[(
+            "https://alice.pods.example/notes/.acl#friends",
+            "http://www.w3.org/ns/auth/acl#condition",
+            "https://alice.pods.example/notes/.acl#c",
+        )]),
+    );
+    put_graph(
+        dir.path(),
+        "alice",
+        &doc("alice", "groups/friends"),
+        &[(
+            "https://alice.pods.example/groups/friends#it",
+            "http://www.w3.org/2006/vcard/ns#hasMember",
+            BOB_ID,
+        )],
+    );
+    let (documents, _kernel, _cuts) = wired(dir.path(), Limits::default());
+    let bob = documents
+        .grant("alice", Agent::WebId(BOB_ID), false)
+        .unwrap();
+    assert!(bob.scopes.is_empty());
+    let refused = bob.refused.unwrap().to_string();
+    assert!(refused.contains("acl:condition"), "{refused}");
+    assert!(!refused.contains(BOB_ID), "{refused}");
+    let owner = documents
+        .grant("alice", Agent::WebId("https://alice.example/#me"), true)
+        .unwrap();
+    assert!(owner
+        .scopes
+        .iter()
+        .all(|s| s.starts_with("urn:cap:solid:control:")));
+    assert!(!owner.scopes.is_empty());
+}

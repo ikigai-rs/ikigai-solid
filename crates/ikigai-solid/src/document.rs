@@ -415,6 +415,8 @@ struct Inner {
     limits: Limits,
     open: Mutex<HashMap<String, Slot>>,
     cuts: std::sync::RwLock<Vec<Cut>>,
+    /// Each pod's grant compositions, by pod and then by grant name ([`Documents::grant`]).
+    grants: Mutex<HashMap<String, HashMap<String, crate::acl::Grant>>>,
 }
 
 /// The document mount: a pod's RDF documents, one store per pod. `Clone` shares the stores.
@@ -456,6 +458,7 @@ impl Documents {
                 limits,
                 open: Mutex::new(HashMap::new()),
                 cuts: std::sync::RwLock::new(Vec::new()),
+                grants: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -529,6 +532,89 @@ impl Documents {
             Arc::strong_count(&slot.store) > 1 || now.duration_since(slot.used) < idle
         });
         before - open.len()
+    }
+
+    /// The grant composition `urn:solid:grant:pod:{pod}:agent:{webid key}` (or `…:agent:public`):
+    /// every access list of `pod`, read from its store, translated for `agent`, with the owner's
+    /// Control when `owner` ([`crate::acl::compose`]). Not served as a resource yet: the door
+    /// calls this, and only for the agent it verified, since it states what that person may
+    /// reach. Cached until any write or delete in the pod: it depends on
+    /// `urn:solid:acl:pod:{pod}` and on each group document it read, and a write may change
+    /// either.
+    pub fn grant(
+        &self,
+        pod: &str,
+        agent: crate::acl::Agent<'_>,
+        owner: bool,
+    ) -> Result<crate::acl::Grant> {
+        use crate::acl::{compose, grant_name, Body, Group, List};
+        let root = format!("{DOCUMENT_PREFIX}{pod}:path:");
+        let not_served = || Error::NotFound(format!("{root} names no pod this server serves"));
+        self.inner.map.url(&root).ok_or_else(not_served)?;
+        let Some(name) = grant_name(pod, &agent) else {
+            // A WebID with no key is given nothing but what everyone is.
+            return self.grant(pod, crate::acl::Agent::Public, false);
+        };
+        let key = format!("{name}{}", if owner { ":owner" } else { "" });
+        if let Some(grant) = self.cached_grant(pod, &key) {
+            return Ok(grant);
+        }
+        let grant = if !self.inner.root.join(pod_directory(pod)?).exists() {
+            compose(pod, &[], agent, owner, &|_| Group::Elsewhere)
+        } else {
+            let store = self.pod(pod)?;
+            let store = store.handle();
+            let lists = stored_lists(store, pod)?;
+            let addresses: Vec<(String, String, Vec<Triple>)> = lists
+                .into_iter()
+                .map(|(subject, triples)| {
+                    // A subject the map does not serve has no address its list could name:
+                    // its list then names another resource, and is refused.
+                    let iri = self.inner.map.url(&subject).unwrap_or_default();
+                    (subject, iri, triples)
+                })
+                .collect();
+            let lists: Vec<List<'_>> = addresses
+                .iter()
+                .map(|(subject, iri, triples)| List {
+                    subject,
+                    subject_iri: iri,
+                    body: Body::Stored(triples),
+                })
+                .collect();
+            let group = |at: &str| -> Group {
+                let address = at.split('#').next().unwrap_or(at);
+                match self.inner.map.name(address) {
+                    Some(name) if name.starts_with(&root) => {
+                        match graph_triples(store, &name, crate::acl::MAX_GROUP_TRIPLES) {
+                            Ok(triples) => Group::Stored { name, triples },
+                            // A group that cannot be read is refused, as one elsewhere is.
+                            Err(_) => Group::Elsewhere,
+                        }
+                    }
+                    _ => Group::Elsewhere,
+                }
+            };
+            compose(pod, &lists, agent, owner, &group)
+        };
+        self.inner
+            .grants
+            .lock()
+            .expect("grants lock")
+            .entry(pod.to_string())
+            .or_default()
+            .insert(key, grant.clone());
+        Ok(grant)
+    }
+
+    fn cached_grant(&self, pod: &str, key: &str) -> Option<crate::acl::Grant> {
+        let grants = self.inner.grants.lock().expect("grants lock");
+        grants.get(pod)?.get(key).cloned()
+    }
+
+    /// Forget every grant composition of `pod`, after a write or delete there.
+    fn forget_grants(&self, pod: &str) {
+        self.inner.grants.lock().expect("grants lock").remove(pod);
     }
 
     /// The region that governs `name` in `pod`. A pod with no directory yet holds no list, so
@@ -761,6 +847,51 @@ impl Target {
 }
 
 /// The last write time of `graph`, from the pod store's default graph.
+/// Every access list `pod`'s store holds, as (its subject's document name, its triples), at
+/// most one past [`crate::acl::MAX_LISTS_PER_POD`] and each at most one triple past
+/// [`crate::acl::MAX_LIST_TRIPLES`], so the composition refuses past a bound without reading
+/// everything.
+fn stored_lists(store: &Store, pod: &str) -> Result<Vec<(String, Vec<Triple>)>> {
+    let prefix = format!("{ACL_PREFIX}{pod}:path:");
+    let mut names: Vec<(String, String)> = Vec::new();
+    for quad in store.quads_for_pattern(
+        None,
+        Some(NamedNodeRef::new_unchecked(MODIFIED)),
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        let quad = quad.map_err(storage)?;
+        if let oxrdf::NamedOrBlankNode::NamedNode(subject) = &quad.subject {
+            if let Some(path) = subject.as_str().strip_prefix(&prefix) {
+                names.push((subject.as_str().to_string(), path.to_string()));
+                if names.len() > crate::acl::MAX_LISTS_PER_POD {
+                    break;
+                }
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|(list, path)| {
+            let triples = graph_triples(store, &list, crate::acl::MAX_LIST_TRIPLES)?;
+            Ok((format!("{DOCUMENT_PREFIX}{pod}:path:{path}"), triples))
+        })
+        .collect()
+}
+
+/// The triples of the named graph `name`, at most one past `max`.
+fn graph_triples(store: &Store, name: &str, max: usize) -> Result<Vec<Triple>> {
+    let graph = NamedNodeRef::new_unchecked(name);
+    let mut out = Vec::new();
+    for quad in store.quads_for_pattern(None, None, None, Some(graph.into())) {
+        out.push(Triple::from(quad.map_err(storage)?));
+        if out.len() > max {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 fn modified(store: &Store, graph: &NamedNode) -> Result<Option<u64>> {
     let predicate = NamedNodeRef::new_unchecked(MODIFIED);
     for quad in store.quads_for_pattern(
@@ -2301,6 +2432,7 @@ impl DocumentEndpoint {
         );
         drop(guard);
         let (created, threads) = written?;
+        self.0.forget_grants(&target.pod);
         self.0.cut(&threads);
         let verb = if created { "created" } else { "replaced" };
         Ok(ack(format!("{verb} {}", target.name)))
@@ -2323,6 +2455,7 @@ impl DocumentEndpoint {
         let written = self.write_locked(pod, inv, target, conditions, folder, new, record);
         drop(guard);
         let (created, threads) = written?;
+        self.0.forget_grants(&target.pod);
         self.0.cut(&threads);
         Ok(created)
     }
@@ -2529,6 +2662,7 @@ impl DocumentEndpoint {
             .collect();
         // Every cached composition of the pod's access lists is worked out again.
         threads.push(acl_thread(&target.pod));
+        self.0.forget_grants(&target.pod);
         self.0.cut(&threads);
         Ok(ack(format!("deleted {}", target.name)))
     }

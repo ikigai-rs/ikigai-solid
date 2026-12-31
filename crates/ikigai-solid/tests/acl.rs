@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 
 use ikigai_solid::acl::{
-    compose, governing_region, grant_name, owner_control, translate, Agent, Group, List, Refusal,
-    MAX_AUTHORIZATIONS_PER_LIST, MAX_GROUP_MEMBERS, MAX_LISTS_PER_POD, MAX_LIST_BYTES,
+    compose, governing_region, grant_name, owner_control, translate, Agent, Body, Group, List,
+    Refusal, MAX_AUTHORIZATIONS_PER_LIST, MAX_GROUP_MEMBERS, MAX_LISTS_PER_POD, MAX_LIST_BYTES,
 };
 use ikigai_solid::document::{acl_name, Mode, Region};
 
@@ -29,7 +29,7 @@ fn list<'a>(subject: &'a str, iri: &'a str, turtle: &'a str) -> List<'a> {
     List {
         subject,
         subject_iri: iri,
-        turtle: turtle.as_bytes(),
+        body: Body::Turtle(turtle.as_bytes()),
     }
 }
 
@@ -406,13 +406,15 @@ fn another_pods_owner_gets_nothing_here() {
     );
     assert!(mallory.scopes.is_empty());
     assert_eq!(
-        grant_name("alice", &Agent::Public),
-        "urn:solid:grant:pod:alice:agent:public"
+        grant_name("alice", &Agent::Public).as_deref(),
+        Some("urn:solid:grant:pod:alice:agent:public")
     );
-    let key = grant_name("alice", &Agent::WebId(BOB));
+    let key = grant_name("alice", &Agent::WebId(BOB)).unwrap();
     assert!(key.starts_with("urn:solid:grant:pod:alice:agent:"));
     assert_eq!(key.matches(':').count(), 6, "{key}");
-    assert_ne!(key, grant_name("bob", &Agent::WebId(BOB)));
+    assert_ne!(Some(key), grant_name("bob", &Agent::WebId(BOB)));
+    // A WebID with no key has no grant name, and so no grant.
+    assert_eq!(grant_name("alice", &Agent::WebId("not an iri")), None);
 }
 
 // ---- Deliverable 7: bounds ----

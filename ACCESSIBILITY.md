@@ -238,6 +238,11 @@ Each names the list and the feature, never the agent who asked. Pinned by
   know`, `an acl: property outside an acl:Authorization`, or `acl:{name}` for any other
   property of the `acl:` vocabulary (pinned by `what_cannot_be_honored_is_refused_by_name`).
 
+The grant composition (`Documents::grant`, not served yet) refuses a pod the map does not hold
+with `not found: urn:solid:document:pod:{pod}:path: names no pod this server serves` (pinned by
+`the_grant_composition_is_read_from_the_store_and_forgotten_on_a_write`,
+`crates/ikigai-solid/tests/addition.rs`).
+
 A refusal by a document's governing region uses the existing sentence, `{name} needs {mode}
 access, which this request does not have`, the same words whether the document exists or not
 (pinned by `a_list_in_the_store_decides_the_governing_region`, `crates/ikigai-solid/tests/addition.rs`).

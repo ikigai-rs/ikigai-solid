@@ -16,7 +16,10 @@ the release that carries it.
   (at most 256 KiB, 4096 triples and 256 authorizations) for one agent; `acl::compose` reads
   every list of a pod (at most 1024), fails the whole pod closed on any list that does not parse
   or uses a refused feature, any `acl:condition` included, and adds the owner's Control on every
-  region. `acl::grant_name` names the composition. Nothing can write a list through the server
+  region. `acl::grant_name` names the composition, and `Documents::grant` works it out from the pod's
+  store (its lists, and each group document of the same pod they name), cached until any write
+  or delete in the pod; it is not served as a resource yet, and the door must pass `owner` only
+  from the storage record. Nothing can write a list through the server
   yet (part 2). New sentences are in `ACCESSIBILITY.md`.
 - Adding to a folder under a name the server chooses (`ikigai_solid::document`, build item B3,
   part 2, ledger #5520). A new name, `urn:solid:addition:pod:{pod}:path:{folder}`
