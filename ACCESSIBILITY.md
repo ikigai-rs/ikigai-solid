@@ -179,6 +179,8 @@ DNS and certificate setup are outside the library.
     and `an_agent_reads_course_and_is_refused_the_diary_and_cannot_widen`);
   - `not found: {name} does not exist`, also for a path that would leave the pod's folder;
   - `{name} holds more than 65536 bytes, which this demonstration does not read`;
+  - for a write to any of these names: `unsupported: {name} is read only in this demonstration`
+    (pinned by `a_write_is_refused_and_changes_nothing`);
   - a visitor's request for a personal name gets the kernel's own `no endpoint resolved for
     {name}`, the same as for a name that never existed (pinned by
     `each_person_reads_their_own_profile_by_one_name_and_a_visitor_finds_nothing`).

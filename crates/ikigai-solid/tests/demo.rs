@@ -16,6 +16,9 @@
 //! Threads cut by the host: a file's own name when it changes, and
 //! `urn:solid:availability:pod:{pod}` when the pod goes away or comes back.
 //!
+//! The host has to cut that second name. A folder that vanishes without the cut leaves its cached
+//! content showing until something cuts it, since the kernel does not watch files.
+//!
 //! Nothing here is a Solid server: there are no access lists, no sign-in and no HTTP. The
 //! capability a test holds stands for what the door would mint after sign-in.
 
@@ -25,9 +28,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ikigai_core::{
-    ActionSpec, AsyncFnEndpoint, Bindings, Capability, Description, EndpointSpace, Error, Exact,
-    FnEndpoint, Grammar, Invocation, Iri, Kernel, ListenSpec, ReprType, Representation, Request,
-    Result, Scope, Verb, CAP_LISTEN,
+    ActionSpec, ArgRef, AsyncFnEndpoint, Bindings, Capability, Description, EndpointSpace, Error,
+    Exact, FnEndpoint, Grammar, Invocation, Iri, Kernel, ListenSpec, ReprType, Representation,
+    Request, Result, Scope, Verb, CAP_LISTEN,
 };
 use ikigai_solid::document::{Mode, Region};
 
@@ -154,9 +157,22 @@ fn plain(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Everything here is read only. The kernel hands an endpoint a write it never declared, and
+/// answering that with the text would look like a write that worked.
+fn read_only(inv: &Invocation<'_>) -> Result<()> {
+    match inv.request.verb {
+        verb @ (Verb::Sink | Verb::Delete) => Err(Error::Unsupported {
+            verb: Some(verb),
+            detail: format!("{} is read only in this demonstration", inv.request.target),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// The pods' folders: the atom `urn:solid:document:pod:{pod}:path:{path}` is a file here.
 fn folder_endpoint(folders: Arc<BTreeMap<String, PathBuf>>) -> FnEndpoint {
     FnEndpoint::new("solid-demo-folder", move |inv: &Invocation<'_>| {
+        read_only(inv)?;
         let name = inv.request.target.as_str().to_string();
         let pod = inv.bindings.get("pod").unwrap_or_default();
         let path = inv.bindings.get("path").unwrap_or_default();
@@ -176,10 +192,16 @@ fn folder_endpoint(folders: Arc<BTreeMap<String, PathBuf>>) -> FnEndpoint {
         }
         let parts = segments(path).ok_or_else(|| Error::NotFound(format!("{name} does not exist")))?;
         let file = parts.iter().fold(folder.clone(), |file, part| file.join(part));
-        // A link could lead out of the folder, so only a plain file is read.
+        // A link anywhere on the path could lead out of the folder, and a file system that
+        // ignores case would answer for a name nothing cuts. So the file's real path has to be
+        // exactly the path the name spells.
+        let real = folder.canonicalize().ok().map(|root| {
+            parts.iter().fold(root, |path, part| path.join(part))
+        });
         let meta = std::fs::symlink_metadata(&file)
             .ok()
             .filter(|meta| meta.file_type().is_file())
+            .filter(|_| real.is_some() && file.canonicalize().ok() == real)
             .ok_or_else(|| Error::NotFound(format!("{name} does not exist")))?;
         if meta.len() > MAX_FILE_BYTES {
             return Err(Error::Refused(format!(
@@ -214,6 +236,7 @@ fn corridor(pod: &str) -> Arc<EndpointSpace> {
     let alias = AsyncFnEndpoint::new("solid-demo-mine", move |inv| {
         let target = document(&owner, inv.bindings.get("path").unwrap_or_default());
         Box::pin(async move {
+            read_only(inv)?;
             let iri = Iri::parse(&target)
                 .map_err(|_| Error::NotFound(format!("{target} does not exist")))?;
             inv.source(&iri).await
@@ -236,6 +259,7 @@ fn corridor(pod: &str) -> Arc<EndpointSpace> {
 fn panel() -> AsyncFnEndpoint {
     AsyncFnEndpoint::new("solid-demo-panel", |inv| {
         Box::pin(async move {
+            read_only(inv)?;
             let profile = inv
                 .source(&Iri::parse(format!("{MINE_PREFIX}profile")).unwrap())
                 .await;
@@ -274,6 +298,7 @@ fn panel() -> AsyncFnEndpoint {
 fn page() -> AsyncFnEndpoint {
     AsyncFnEndpoint::new("solid-demo-page", |inv| {
         Box::pin(async move {
+            read_only(inv)?;
             let shared = inv
                 .issue_attenuated(
                     Request::new(Verb::Source, Iri::parse(SHARED).unwrap()),
@@ -327,7 +352,8 @@ impl Host {
         let folders = Arc::new(folders);
         let shared_runs = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&shared_runs);
-        let shared = FnEndpoint::new("solid-demo-shared", move |_| {
+        let shared = FnEndpoint::new("solid-demo-shared", move |inv| {
+            read_only(inv)?;
             counted.fetch_add(1, Ordering::SeqCst);
             Ok(
                 Representation::new(ReprType::new("text/plain"), SHARED_TEXT.as_bytes().to_vec())
@@ -399,6 +425,26 @@ impl Host {
         let request = Request::new(Verb::Source, Iri::parse(name).unwrap());
         self.kernel
             .is_cached_in(&request, capability, &Self::space(pod))
+    }
+
+    /// Every entry the kernel could still serve that names `pod`, for every caller, from the
+    /// operator's readout. `cached` cannot say this: it answers for one caller, and never for an
+    /// answer kept under its endpoint's own key (`Kernel::with_leaf_key`).
+    async fn live_entries(&self, pod: &str) -> Vec<String> {
+        let request = Request::new(Verb::Source, Iri::parse("urn:kernel:cache").unwrap());
+        let answer = self
+            .kernel
+            .issue(request, &Capability::root())
+            .await
+            .unwrap();
+        String::from_utf8(answer.bytes)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(&format!("pod:{pod}")) && line.contains(" live "))
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|name| *name != SHARED)
+            .map(str::to_string)
+            .collect()
     }
 
     /// A file changes: the host writes it and cuts its name, as a folder watcher would.
@@ -493,6 +539,16 @@ async fn another_pods_owner_is_refused_without_learning_what_exists() {
             there.replace("profile", "X"),
             absent.replace("no-such-file", "X")
         );
+        // Nor does it say whether the pod exists, to bob or to a visitor.
+        for asker in [&bob, &Host::visitor()] {
+            let pod_there = said(host.read(&document("alice", "profile"), asker, pod).await);
+            let no_pod = said(host.read(&document("nobody", "profile"), asker, pod).await);
+            assert!(pod_there.starts_with("denied: "), "{pod_there}");
+            assert_eq!(
+                pod_there.replace("alice", "P"),
+                no_pod.replace("nobody", "P")
+            );
+        }
     }
     // Bob's authority in alice's corridor (a door that put the wrong corridor in front) still
     // reads nothing of alice's: the corridor names the pod, the capability decides.
@@ -521,6 +577,12 @@ async fn an_agent_reads_course_and_is_refused_the_diary_and_cannot_widen() {
         .attenuate([read_under("alice", "course/")])
         .allows(&read_under("alice", "course/")));
     let agent = Host::agent(&alice, "alice", "course/").unwrap();
+    // Alice has read her diary, so its answer is cached before the agent asks for it.
+    for _ in 0..2 {
+        host.read(&format!("{MINE_PREFIX}diary/today"), &alice, Some("alice"))
+            .await
+            .unwrap();
+    }
     // The door mints nothing the owner was not granted.
     assert!(Host::agent(&Host::owner("bob"), "alice", "course/").is_none());
     assert_eq!(
@@ -544,6 +606,17 @@ async fn an_agent_reads_course_and_is_refused_the_diary_and_cannot_widen() {
          request does not have"
     );
     assert_eq!(diary.replace("today", "X"), absent.replace("never", "X"));
+    // Nor through `course/`: the way back up is a name that does not exist, for a file that is
+    // there and for one that is not.
+    for up in ["course/../", "course/%2e%2e/"] {
+        for file in ["diary/today", "diary/never"] {
+            let name = document("alice", &format!("{up}{file}"));
+            assert_eq!(
+                said(host.read(&name, &agent, Some("alice")).await),
+                format!("not found: {name} does not exist")
+            );
+        }
+    }
     // Its own profile is outside `course/` too.
     assert!(said(
         host.read(&format!("{MINE_PREFIX}profile"), &agent, Some("alice"))
@@ -622,9 +695,27 @@ async fn a_pod_taken_away_shows_no_old_content_and_leaves_none_cached() {
     host.read(&mine("profile"), &alice, Some("alice"))
         .await
         .unwrap();
+    // The agent has read too, so its answers have to go as well.
+    let agent = Host::agent(&alice, "alice", "course/").unwrap();
+    host.read(&mine("course/notes"), &agent, Some("alice"))
+        .await
+        .unwrap();
     assert!(host.cached(PAGE, &alice, Some("alice")));
+    let live = host.live_entries("alice").await;
+    for name in [
+        PAGE.to_string(),
+        PANEL.to_string(),
+        mine("profile"),
+        mine("course/notes"),
+        document("alice", "profile"),
+    ] {
+        assert!(live.contains(&name), "{name} is not in {live:?}");
+    }
 
     host.take_away("alice");
+    // Nothing of the pod's can be served from here on, to anyone. The kernel drops an entry's
+    // bytes when its name is next asked for or its room is needed, not at the cut.
+    assert_eq!(host.live_entries("alice").await, Vec::<String>::new());
 
     let page = host.read(PAGE, &alice, Some("alice")).await.unwrap();
     assert_eq!(page, format!("{SHARED_TEXT}\n\n{PANEL_NO_ANSWER}"));
@@ -682,6 +773,13 @@ async fn no_answer_from_one_pod_is_served_to_the_other_cached_or_not() {
     // The shared text is one entry between everyone: made at most twice for three people (the
     // first sighting takes its own chain's key; leaf keying shares it from then on).
     assert!(host.shared_runs.load(Ordering::SeqCst) <= 2);
+    // Asked for by its own name, a cached answer is still refused to the other person.
+    for (pod, other, space) in [("alice", &bob, "bob"), ("bob", &alice, "alice")] {
+        for path in ["profile", "course/notes"] {
+            let answer = said(host.read(&document(pod, path), other, Some(space)).await);
+            assert!(answer.starts_with("denied: "), "{answer}");
+        }
+    }
     // A change in alice's pod leaves bob's page cached, and bob's page never shows it.
     host.write("alice", "course/notes", "Alice's notes, version 2");
     assert!(host.cached(PAGE, &bob, Some("bob")));
@@ -690,6 +788,98 @@ async fn no_answer_from_one_pod_is_served_to_the_other_cached_or_not() {
         .await
         .unwrap()
         .contains("Alice"));
+}
+
+// 5, for one capability that may read both pods (each has shared with the other): only the
+// corridor's name keeps the two pages apart in the cache.
+#[tokio::test]
+async fn one_capability_for_both_pods_still_gets_the_page_of_the_space_it_asks_in() {
+    let host = Host::new();
+    let both = Capability::scoped([read_under("alice", ""), read_under("bob", "")]);
+    for _ in 0..2 {
+        let a = host.read(PAGE, &both, Some("alice")).await.unwrap();
+        let b = host.read(PAGE, &both, Some("bob")).await.unwrap();
+        assert!(a.contains("Alice") && !a.contains("Bob"), "{a}");
+        assert!(b.contains("Bob") && !b.contains("Alice"), "{b}");
+    }
+}
+
+// 2 and 5, for links: a link in a pod's folder, to a file or to a folder, leads nowhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_in_a_pods_folder_leads_nowhere() {
+    use std::os::unix::fs::symlink;
+    let host = Host::new();
+    let alice = Host::owner("alice");
+    let agent = Host::agent(&alice, "alice", "course/").unwrap();
+    let course = host.folder("alice").join("course");
+    symlink(host.folder("bob"), course.join("friend")).unwrap();
+    symlink(host.folder("bob").join("profile"), course.join("file")).unwrap();
+    symlink(host.folder("alice").join("diary"), course.join("back")).unwrap();
+    for (path, asker) in [
+        ("course/friend/profile", &alice),
+        ("course/file", &alice),
+        ("course/back/today", &agent),
+    ] {
+        let answer = said(
+            host.read(&format!("{MINE_PREFIX}{path}"), asker, Some("alice"))
+                .await,
+        );
+        assert_eq!(
+            answer,
+            format!("not found: {} does not exist", document("alice", path))
+        );
+    }
+}
+
+// 3: a file has one name. In another case it is a name that does not exist, also on a file
+// system that ignores case, where a cut of the real name would not reach it.
+#[tokio::test]
+async fn a_name_in_another_case_does_not_exist() {
+    let host = Host::new();
+    assert_eq!(
+        said(
+            host.read(
+                &format!("{MINE_PREFIX}Profile"),
+                &Host::owner("alice"),
+                Some("alice")
+            )
+            .await
+        ),
+        "not found: urn:solid:document:pod:alice:path:Profile does not exist"
+    );
+}
+
+// Nothing here can be written. Each name says so, and the file stays as it was.
+#[tokio::test]
+async fn a_write_is_refused_and_changes_nothing() {
+    let host = Host::new();
+    let alice = Host::owner("alice");
+    for name in [
+        PAGE.to_string(),
+        PANEL.to_string(),
+        SHARED.to_string(),
+        format!("{MINE_PREFIX}profile"),
+        document("alice", "profile"),
+    ] {
+        for verb in [Verb::Sink, Verb::Delete] {
+            let request = Request::new(verb, Iri::parse(&name).unwrap())
+                .with_arg("content", ArgRef::Inline(b"changed".to_vec()));
+            let error = host
+                .kernel
+                .issue_in(request, &alice, Host::space(Some("alice")))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("unsupported: {name} is read only in this demonstration")
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(host.folder("alice").join("profile")).unwrap(),
+        "Alice, a student"
+    );
 }
 
 // The demonstration's other sentences, as a person or a log reads them.
