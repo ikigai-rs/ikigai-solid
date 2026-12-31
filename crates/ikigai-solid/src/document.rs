@@ -32,7 +32,7 @@
 //! **Who may** (the note's "Scopes keyed by the governing region"). A request is checked as the
 //! (region, mode) pairs it needs, each as the exact scope
 //! `urn:cap:solid:{mode}:inherited:{container}` or `urn:cap:solid:{mode}:own:{resource}`. Until
-//! access lists are read (ledger #5430), every document is governed by its pod's root container
+//! access lists are read (ledger #5432), every document is governed by its pod's root container
 //! ([`governing_region`] is the one place that decides it). Write includes Append.
 //!
 //! | Verb | Needs |
@@ -41,11 +41,23 @@
 //! | `Source` on a folder's list | Read on the folder |
 //! | `Sink`, replacing | Write on the document |
 //! | `Sink`, creating | Append on the nearest folder that exists, Append on each missing folder above the document, and Write on the document |
-//! | `Delete` | Write on the document and Write on its folder |
+//! | `Sink` on `urn:solid:addition:pod:{pod}:path:{folder}` (an HTTP `POST`) | Append on the folder and Append on the name to be created; the folder must exist |
+//! | `Delete` | Write on the document and Write on its folder; its access list goes in the same store update |
 //! | `Sink` or `Delete` with `If-Match` or `If-None-Match` listing tags | Read on the document as well |
 //!
 //! Every check that does not depend on the document's existence runs before the store is
 //! opened, so a refusal never says whether the document exists.
+//!
+//! **Adding to a folder** (build item B3, part 2). A `Sink` on the folder's addition name,
+//! `urn:solid:addition:pod:{pod}:path:{folder}` ([`addition_name`]), writes a new document
+//! under a name the server chooses: the folder's and 128 random bits in lower-case base32, or
+//! the `Slug` argument when it is one safe segment, free with and without a final slash, and
+//! does not end in `.acl`. A `type` of `ldp:Container` or `ldp:BasicContainer` makes a folder.
+//! It answers `created {name}` ([`created_name`]); never replaces a document.
+//!
+//! **Deleting a document deletes its access list**, `urn:solid:acl:pod:{pod}:path:{path}`
+//! ([`acl_name`]): its named graph and its records in the default graph, in the same store
+//! update, and cuts `urn:solid:acl:pod:{pod}` ([`acl_thread`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -82,6 +94,51 @@ pub fn containment_name(folder: &str) -> Option<String> {
     let (_, path) = rest.split_once(":path:")?;
     (path.is_empty() || path.ends_with('/')).then(|| format!("{CONTAINMENT_PREFIX}{rest}"))
 }
+
+/// Every folder's addition name is this, then `{pod}:path:{the folder's path}`: a `Sink` on it
+/// adds a document to the folder under a name the server chooses (an HTTP `POST`).
+pub const ADDITION_PREFIX: &str = "urn:solid:addition:pod:";
+
+/// The name a `POST` to the folder named `folder` is sent to, a document name whose path is
+/// empty or ends in `/`; `None` for any other name.
+pub fn addition_name(folder: &str) -> Option<String> {
+    let rest = folder.strip_prefix(DOCUMENT_PREFIX)?;
+    let (_, path) = rest.split_once(":path:")?;
+    (path.is_empty() || path.ends_with('/')).then(|| format!("{ADDITION_PREFIX}{rest}"))
+}
+
+/// Every access list's name starts with this, then `{pod}:path:{the path it governs}`. A pod's
+/// access lists are not read yet (ledger #5432); deleting a document deletes its list.
+pub const ACL_PREFIX: &str = "urn:solid:acl:pod:";
+
+/// The name of the access list of the document or folder named `document`; `None` for a name
+/// that is not a document's.
+pub fn acl_name(document: &str) -> Option<String> {
+    let rest = document.strip_prefix(DOCUMENT_PREFIX)?;
+    rest.split_once(":path:")?;
+    Some(format!("{ACL_PREFIX}{rest}"))
+}
+
+/// The golden thread every change to `pod`'s access lists cuts, `urn:solid:acl:pod:{pod}`.
+pub fn acl_thread(pod: &str) -> String {
+    format!("{ACL_PREFIX}{pod}")
+}
+
+/// The answer to an addition is `created {name}`; this is the name, for the door's `Location`.
+/// A name holds no space, so it is the rest of the text after `created `.
+pub fn created_name(answer: &str) -> Option<&str> {
+    answer
+        .strip_prefix("created ")
+        .filter(|name| !name.is_empty() && !name.contains(char::is_whitespace))
+}
+
+/// An addition's hint for the new name, as the door passes the `Slug` header.
+pub const ARG_SLUG: &str = "slug";
+/// An addition's type for the new resource, as the door passes the target of a `Link` header
+/// whose `rel` is `type`. `ldp:Container` or `ldp:BasicContainer` makes a folder.
+pub const ARG_TYPE: &str = "type";
+/// The most bytes a `Slug` may have to be used.
+pub const MAX_SLUG_BYTES: usize = 128;
 
 const LDP_CONTAINS: &str = "http://www.w3.org/ns/ldp#contains";
 const LDP_CONTAINER: &str = "http://www.w3.org/ns/ldp#Container";
@@ -199,8 +256,8 @@ impl Region {
 
 /// The region that governs `name`, a document or container of `pod`.
 ///
-/// Access lists are not read yet (ledger #5430), so every resource of a pod is governed by the
-/// pod's root container, `urn:solid:document:pod:{pod}:path:`. #5430 replaces only this.
+/// Access lists are not read yet (ledger #5432), so every resource of a pod is governed by the
+/// pod's root container, `urn:solid:document:pod:{pod}:path:`. #5432 replaces only this.
 pub fn governing_region(pod: &str, _name: &str) -> Region {
     Region::Inherited(format!("{DOCUMENT_PREFIX}{pod}:path:"))
 }
@@ -385,12 +442,13 @@ impl Documents {
         })
     }
 
-    /// The space a host mounts: every name under [`DOCUMENT_PREFIX`] and
-    /// [`CONTAINMENT_PREFIX`].
+    /// The space a host mounts: every name under [`DOCUMENT_PREFIX`], [`CONTAINMENT_PREFIX`]
+    /// and [`ADDITION_PREFIX`].
     pub fn space(&self) -> EndpointSpace {
         EndpointSpace::new()
             .bind(DocumentGrammar, DocumentEndpoint(self.clone()))
             .bind(ContainmentGrammar, ContainmentEndpoint(self.clone()))
+            .bind(AdditionGrammar, AdditionEndpoint(self.clone()))
     }
 
     /// Give the mount the host's way to cut a golden thread, usually
@@ -573,7 +631,7 @@ impl Target {
     }
 
     fn parse_as(name: &str, prefix: &str) -> Result<Self> {
-        let list = prefix == CONTAINMENT_PREFIX;
+        let list = prefix != DOCUMENT_PREFIX;
         let not_a_name = || {
             Error::NotFound(if list {
                 format!("{name} names no folder this server serves")
@@ -1024,6 +1082,37 @@ fn touch_in(txn: &mut Transaction<'_>, folder: &NamedNode) -> std::result::Resul
     }
     txn.insert(&modified_quad(folder));
     Ok(())
+}
+
+/// What a caller is told when the folder an addition names does not exist.
+fn folder_missing(folder: &str) -> Error {
+    Error::NotFound(format!("{folder} does not exist; nothing was added"))
+}
+
+/// Whether `slug` may be used as a new member's name: one segment of at most
+/// [`MAX_SLUG_BYTES`] bytes, of letters, digits, `-`, `.`, `_` and `~` only (so nothing in it
+/// is percent-encoded or reserved), not `.` or `..`, and not ending in `.acl`, which names an
+/// access list.
+fn safe_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= MAX_SLUG_BYTES
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        && slug != "."
+        && slug != ".."
+        && !slug.to_ascii_lowercase().ends_with(".acl")
+}
+
+/// A new member's name chosen by the server: 128 random bits from the system's generator, in
+/// lower-case base32 without padding (26 letters and digits).
+fn minted_id() -> Result<String> {
+    let mut bits = [0u8; 16];
+    getrandom::fill(&mut bits)
+        .map_err(|e| Error::Unavailable(format!("no random name could be made: {e}")))?;
+    Ok(data_encoding::BASE32_NOPAD
+        .encode(&bits)
+        .to_ascii_lowercase())
 }
 
 /// The faces this mount serves, by `as`.
@@ -1641,6 +1730,11 @@ impl Condition {
 struct Conditions {
     if_match: Option<Condition>,
     if_none_match: Option<Condition>,
+    /// An addition's own rule: the document must not exist yet, so a name chosen from a `Slug`
+    /// and taken since is refused rather than replaced.
+    create_only: bool,
+    /// An addition's own rule: this folder must exist when the document is written.
+    within: Option<NamedNode>,
 }
 
 impl Conditions {
@@ -1649,6 +1743,8 @@ impl Conditions {
         Self {
             if_match: None,
             if_none_match: None,
+            create_only: false,
+            within: None,
         }
     }
 
@@ -1662,6 +1758,8 @@ impl Conditions {
                 .optional_str(ARG_IF_NONE_MATCH)?
                 .map(|value| Condition::parse(ARG_IF_NONE_MATCH, value))
                 .transpose()?,
+            create_only: false,
+            within: None,
         })
     }
 
@@ -1676,6 +1774,11 @@ impl Conditions {
 
     /// Check against the current document's tags, one per face (`None` when it does not exist).
     fn check(&self, name: &str, current: Option<&[String]>) -> Result<()> {
+        if self.create_only && current.is_some() {
+            return Err(Error::Conflict(format!(
+                "{name} was taken while this was being added; nothing was written; send it again"
+            )));
+        }
         if let Some(condition) = &self.if_match {
             if !condition.matches(current, true) {
                 return Err(Error::Conflict(format!(
@@ -2164,6 +2267,11 @@ impl DocumentEndpoint {
         let check = Target::parse(&target.name)?;
         let written = pod.writer.write(
             move |txn| -> std::result::Result<(bool, Option<String>, Vec<String>), TxError> {
+                if let Some(within) = &conditions.within {
+                    if !exists_in(txn, within.as_str())? {
+                        return Err(TxError::Refused(folder_missing(within.as_str())));
+                    }
+                }
                 let current = current_in(txn, &graph, conditions.lists_tags(), folder.as_ref())?;
                 let creating = current.is_none();
                 let mut changed = Vec::new();
@@ -2268,10 +2376,13 @@ impl DocumentEndpoint {
         let pod = self.0.pod(&target.pod)?;
         let (graph, name) = (target.graph.clone(), target.name.clone());
         let parent = NamedNode::new_unchecked(target.container());
+        let acl = NamedNode::new_unchecked(
+            acl_name(target.graph.as_str()).expect("a document's name has an access list"),
+        );
         let guard = pod.lock();
         let old = pod
             .writer
-            .write(move |txn| -> std::result::Result<Option<String>, TxError> {
+            .write(move |txn| -> std::result::Result<Vec<String>, TxError> {
                 let current = current_in(txn, &graph, conditions.lists_tags(), folder.as_ref())?;
                 if current.is_none() {
                     return Err(TxError::Refused(Error::NotFound(format!(
@@ -2294,17 +2405,24 @@ impl DocumentEndpoint {
                     .check(&name, current.as_deref())
                     .map_err(TxError::Refused)?;
                 let old = clear_in(txn, &graph)?;
+                // Solid Protocol 0.11.0, section 5.4: "When a contained resource is deleted,
+                // the server MUST also delete the associated auxiliary resources". Its access
+                // list goes in the same update, so a document created again at this name is
+                // never governed by it.
+                let old_acl = clear_in(txn, &acl)?;
                 touch_in(txn, &parent)?;
-                Ok(old)
+                Ok(old.into_iter().chain(old_acl).collect())
             })?;
-        if let Some(old) = old {
-            pod.collect(&old);
+        for old in &old {
+            pod.collect(old);
         }
         drop(guard);
-        let threads: Vec<String> = [target.container(), target.graph.as_str().to_string()]
+        let mut threads: Vec<String> = [target.container(), target.graph.as_str().to_string()]
             .iter()
             .filter_map(|folder| containment_name(folder))
             .collect();
+        // Every cached composition of the pod's access lists is worked out again.
+        threads.push(acl_thread(&target.pod));
         self.0.cut(&threads);
         Ok(ack(format!("deleted {}", target.name)))
     }
@@ -2625,6 +2743,199 @@ impl Endpoint for ContainmentEndpoint {
                     .output(JSON_LD)
                     .fails(FailureClass::Denied)
                     .fails(FailureClass::Permanent)
+                    .fails(FailureClass::Transient),
+            )
+    }
+}
+
+/// Matches every name under [`ADDITION_PREFIX`].
+struct AdditionGrammar;
+
+impl Grammar for AdditionGrammar {
+    fn match_iri(&self, iri: &Iri) -> Option<Bindings> {
+        let rest = iri.as_str().strip_prefix(ADDITION_PREFIX)?;
+        let (pod, path) = rest.split_once(":path:")?;
+        let mut bindings = Bindings::new();
+        bindings.insert("pod", pod);
+        bindings.insert("path", path);
+        Some(bindings)
+    }
+
+    fn pattern(&self) -> String {
+        format!("{ADDITION_PREFIX}{{pod}}:path:{{path}}")
+    }
+}
+
+/// Adding to a folder under a name the server chooses (an HTTP `POST` to the folder).
+struct AdditionEndpoint(Documents);
+
+impl AdditionEndpoint {
+    async fn answer(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let folder = Target::parse_as(inv.request.target.as_str(), ADDITION_PREFIX)?;
+        if !folder.is_container() {
+            return Err(folder.not_served());
+        }
+        let verb = inv.request.verb;
+        // Append on the folder and Append on the name to be created, before anything is read,
+        // so a refusal never says whether the folder exists. A name that does not exist has no
+        // access list of its own (deleting a document deletes its list), so the region that
+        // governs it is the folder's: it is checked again on the chosen name below.
+        //
+        // Web Access Control 1.0.0, section 5.3: "When an operation requests to create a
+        // resource as a member of a container resource, the server MUST match an Authorization
+        // allowing the acl:Append or acl:Write access privilege (as needed by the operation)
+        // on the resource to be created."
+        let folder_region = folder.region();
+        folder.require(inv.capability, Mode::Append, &folder_region)?;
+        let placeholder = format!("{}{}", folder.graph.as_str(), "new");
+        folder.require(
+            inv.capability,
+            Mode::Append,
+            &governing_region(&folder.pod, &placeholder),
+        )?;
+        if verb != Verb::Sink {
+            return Err(Error::Unsupported {
+                verb: Some(verb),
+                detail: format!(
+                    "{} adds a document to a folder with Sink; it cannot be read or deleted",
+                    folder.name
+                ),
+            });
+        }
+        self.0.known(&folder)?;
+        let slug = inv.optional_str(ARG_SLUG)?.map(str::to_string);
+        // Solid Protocol 0.11.0, section 5.3: "Servers MUST create a container with URI path
+        // ending /{id}/ in container / for requests including the HTTP Link header with
+        // rel="type" targeting a valid LDP container type." Any other type makes a document.
+        let container = matches!(
+            inv.optional_str(ARG_TYPE)?,
+            Some(LDP_CONTAINER | LDP_BASIC_CONTAINER)
+        );
+        let pod = self.0.pod(&folder.pod)?;
+        let suffix = if container { "/" } else { "" };
+        let chosen = {
+            let _guard = pod.lock();
+            let store: &Store = pod.handle();
+            if !exists_in(store, folder.graph.as_str()).map_err(storage)? {
+                return Err(folder_missing(folder.graph.as_str()));
+            }
+            // A `Slug` is a hint: used only when it is safe and free, with and without a final
+            // slash, and the name map serves it.
+            let mut chosen = None;
+            if let Some(slug) = slug.as_deref().filter(|slug| safe_slug(slug)) {
+                let path = format!("{}{slug}{suffix}", folder.path);
+                let name = folder.sibling(&path);
+                let twin = twin_path(&path).map(|twin| folder.sibling(&twin));
+                let free = !exists_in(store, &name).map_err(storage)?
+                    && match &twin {
+                        Some(twin) => !exists_in(store, twin).map_err(storage)?,
+                        None => true,
+                    };
+                if free && self.0.inner.map.url(&name).is_some() {
+                    chosen = Some(name);
+                }
+            }
+            match chosen {
+                Some(name) => name,
+                None => folder.sibling(&format!("{}{}{suffix}", folder.path, minted_id()?)),
+            }
+        };
+        drop(pod);
+        let target = Target::parse(&chosen)?;
+        // Refused in the words of the request's own target, never the chosen name.
+        folder.require(inv.capability, Mode::Append, &target.region())?;
+        let base = self.0.known(&target)?;
+        let conditions = Conditions {
+            if_match: None,
+            if_none_match: None,
+            create_only: true,
+            within: Some(folder.graph.clone()),
+        };
+        DocumentEndpoint(self.0.clone())
+            .sink(inv, &target, &base, conditions)
+            .await
+    }
+}
+
+#[async_trait]
+impl Endpoint for AdditionEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        self.answer(inv).await
+    }
+
+    fn name(&self) -> &str {
+        "solid-addition"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("solid-addition")
+            .title("Adding to a Solid pod's folder under a name the server chooses")
+            .summary(
+                "Sink adds a document to an existing folder, as an HTTP POST does: the new name \
+                 is the folder's and a random 128-bit id in lower-case base32, or the Slug when \
+                 it is one safe segment, free and not ending in .acl. A type of ldp:Container or \
+                 ldp:BasicContainer makes a folder. The answer is `created {name}`. Needs \
+                 urn:cap:solid:append (or write) on the folder and on the name to be created; Write \
+                 includes Append.",
+            )
+            .verb(Verb::Sink)
+            .action(
+                ActionSpec::new(Verb::Sink)
+                    .summary("add a document or folder to a folder")
+                    // Append or Write, both on the folder and on the new name: Web Access
+                    // Control lets Write stand for Append. A kernel's floor is one presence test
+                    // per declared family and cannot say "either", so the family is the one both
+                    // share; the mount checks the exact modes.
+                    .requires("urn:cap:solid:*")
+                    .input(
+                        ArgSpec::new("pod")
+                            .summary("the pod's key")
+                            .class(XSD_STRING)
+                            .binding(),
+                    )
+                    .input(
+                        ArgSpec::new("path")
+                            .summary(
+                                "the folder's path in the pod, empty for the root or ending in \
+                                 /, percent-encoding kept",
+                            )
+                            .class(XSD_STRING)
+                            .binding(),
+                    )
+                    .input(
+                        ArgSpec::new(ARG_CONTENT)
+                            .summary(
+                                "the document: text/turtle or application/ld+json, at most \
+                                 16 MiB, or a file of any other type, at most 256 MiB",
+                            )
+                            .class(XSD_STRING)
+                            .reads_body(),
+                    )
+                    .input(
+                        ArgSpec::new(ARG_CONTENT_TYPE)
+                            .summary("the body's media type")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new(ARG_SLUG)
+                            .summary("a hint for the new name, as the Slug header gives it")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new(ARG_TYPE)
+                            .summary(
+                                "the new resource's type, as a Link header with rel=type gives \
+                                 it; ldp:Container or ldp:BasicContainer makes a folder",
+                            )
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .output("text/plain;charset=utf-8")
+                    .fails(FailureClass::Denied)
+                    .fails(FailureClass::Permanent)
+                    .fails(FailureClass::OverBudget)
                     .fails(FailureClass::Transient),
             )
     }

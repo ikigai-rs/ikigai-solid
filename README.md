@@ -157,8 +157,21 @@ Solid documents.
   `a/b/c.ttl` makes `a/` and `a/b/` when they are missing, in the same store update. Creating
   needs `append` on the nearest folder that exists and on each missing one, and `write` on the
   document.
+- **Adding under a name the server chooses** (an HTTP `POST`). `Sink` on
+  `urn:solid:addition:pod:{pod}:path:{folder}` (`document::addition_name`) writes a new
+  document in an existing folder and answers `created {name}` (`document::created_name` gives
+  the name, for `Location`). The name is the folder's and 128 random bits in lower-case base32,
+  or the `slug` argument when it is one segment of letters, digits, `-`, `.`, `_` and `~`, is
+  free with and without a final slash, and does not end in `.acl`. A `type` argument of
+  `ldp:Container` or `ldp:BasicContainer` makes a folder. It needs `append` (or `write`) on the
+  folder and on the new name, never replaces a document, and takes the same `content` and
+  `content-type` as a `Sink` on a document. The door must send a `POST` to a folder this way,
+  with the `Slug` header as `slug` and a `Link` header's `rel="type"` target as `type`.
 - **Deleting** needs `write` on the target and on its folder. A folder with members is refused
-  as a conflict, and the pod's root is never deleted.
+  as a conflict, and the pod's root is never deleted. The deleted document's access list,
+  `urn:solid:acl:pod:{pod}:path:{path}`, goes in the same store update, and
+  `urn:solid:acl:pod:{pod}` is cut, so a document created again at that name is not governed by
+  the old list.
 - **One name with and without the slash.** While `a/` exists, `a` cannot be created, and the
   other way round. Nothing can be created under a document. All three are conflicts.
 - **Last write.** `Documents::last_modified` on a folder changes when its own triples or its
@@ -198,11 +211,11 @@ keeps no creator, and nothing records who wrote or read what.
 **Linked Data Notifications.** Both versions, section 6: "A Solid server MUST conform to the
 LDN specification by implementing the Receiver parts to receive notifications and make Inbox
 contents available [LDN]." What already meets it: a JSON-LD body is stored and served as
-`application/ld+json`, so a notification written to a known name is kept and read back. What is
-missing: `POST` to an inbox container with a name the server chooses (part 2 of build item B3);
-the `ldp:inbox` link a sender finds the inbox by, and the answers'
+`application/ld+json`, so a notification written to a known name is kept and read back. A `POST` to an
+inbox with a name the server chooses has its endpoint (build item B3, part 2). What is
+missing: the `ldp:inbox` link a sender finds the inbox by, and the answers'
 status and `Location` (the door, B7); and rules that let a sender append to an inbox it cannot
-read (access lists, ledger #5430). So this server is not yet an LDN receiver.
+read (access lists, ledger #5432). So this server is not yet an LDN receiver.
 
 ## Known limits
 

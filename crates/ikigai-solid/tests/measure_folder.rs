@@ -101,3 +101,51 @@ async fn reading_a_folder() {
     println!("a folder of 10 members in a pod of 10,000 documents: median {few:?} of 21 reads");
     println!("a folder of 10,000 members: median {many:?} of 21 reads");
 }
+
+#[tokio::test]
+#[ignore = "a measurement, run by hand in a release build"]
+async fn adding_to_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    fill(
+        dir.path(),
+        "large",
+        (0..10_000).map(|i| format!("many/{i}")).collect(),
+    );
+    let map = NameMap::by_host(&[("large", "large.pods.example", &[][..])]).unwrap();
+    let documents = Documents::new(map, dir.path()).unwrap();
+    let kernel = Kernel::new(Arc::new(documents.space()));
+    // The first read opens the store and adds the folders; it is not counted.
+    kernel
+        .issue(
+            Request::new(
+                Verb::Source,
+                Iri::parse("urn:solid:document:pod:large:path:").unwrap(),
+            ),
+            &Capability::root(),
+        )
+        .await
+        .unwrap();
+    let mut times = Vec::new();
+    for _ in 0..21 {
+        let add = Request::new(
+            Verb::Sink,
+            Iri::parse("urn:solid:addition:pod:large:path:many/").unwrap(),
+        )
+        .with_arg(
+            "content",
+            ikigai_core::ArgRef::Inline(b"<#it> <urn:x:p> \"v\" .".to_vec()),
+        )
+        .with_arg(
+            "content-type",
+            ikigai_core::ArgRef::Inline(b"text/turtle".to_vec()),
+        );
+        let start = Instant::now();
+        kernel.issue(add, &Capability::root()).await.unwrap();
+        times.push(start.elapsed());
+    }
+    times.sort();
+    println!(
+        "one addition to a folder of 10,000 members: median {:?} of 21",
+        times[times.len() / 2]
+    );
+}

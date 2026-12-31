@@ -86,12 +86,24 @@ DNS and certificate setup are outside the library.
   application/ld+json:", and the store's detail after "the pod's store failed:", are not pinned:
   - `created {name}`, `replaced {name}`, `deleted {name}`
   - `{name} needs read access, which this request does not have` and the same with `write` (the
-    same words whether the document exists or not). The same sentence with `append` is written
-    but cannot be reached yet: until access lists are read (ledger #5430), a document and its
-    container have one governing region, and Write there includes Append. It will be pinned when
-    #5430 makes it reachable.
+    same words whether the document exists or not). The same sentence with `append` is reached
+    by an addition to a folder (below); a `Sink` cannot reach it yet, since until access lists
+    are read (ledger #5432) a document and its container have one governing region, and Write
+    there includes Append.
   - `{name} names no document this server serves`
   - `{name} does not exist` (a read and a delete)
+  - Additions to a folder under a name the server chooses (build item B3, part 2), pinned by
+    `addition_sentences_are_plain_words` in `crates/ikigai-solid/tests/addition.rs`:
+    - `created {name}`, where `{name}` is the new document's (the door's `Location`)
+    - `{folder} does not exist; nothing was added`, after "not found:"
+    - `{name} needs append access, which this request does not have`, after "denied:"
+    - `{name} adds a document to a folder with Sink; it cannot be read or deleted`, after
+      "unsupported:"
+    - `{name} names no folder this server serves`, after "not found:", for an addition name whose
+      path is not a folder's (`an_addition_needs_its_folder_to_exist`)
+    - `{name} was taken while this was being added; nothing was written; send it again`, after
+      "conflict:": reached only when another write takes a `Slug`'s name between the server's
+      choice and its write, a race no test sets up; not pinned
   - Folders (build item B3, part 1), each pinned by the test named beside it in
     `crates/ikigai-solid/tests/folder.rs`:
     - `{name} is a folder, and the server lists its members: a body may not say ldp:contains
@@ -239,7 +251,7 @@ and not yet served. None has been reviewed with a screen reader.
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
-| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; run by `cargo test` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; additions': `addition_sentences_are_plain_words`, `crates/ikigai-solid/tests/addition.rs`; run by `cargo test` |
 | Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
 | Text faces read by a screen reader | Blocked | the document mount serves Turtle and JSON-LD faces, which are data for apps rather than text for people; no human-readable face exists yet, and no screen-reader session has been run |
 
@@ -287,6 +299,8 @@ output people read.
 - 2026-12-30: two refusals of the document mount's third round: a JSON-LD body that is not valid
   JSON, and declarations that could hold more than 64 MiB.
 - 2026-12-31: the pod-in-your-own-space demonstration's page, panel and refusals (ledger #5448).
+- 2026-12-31: an addition to a folder's answer and refusals (build item B3, part 2, ledger #5520);
+  the `append` refusal is now reached and pinned.
 
 ## References
 

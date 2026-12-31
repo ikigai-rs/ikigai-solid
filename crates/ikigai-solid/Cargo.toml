@@ -50,6 +50,12 @@ mime = "0.3.17"
 tempfile = "3"
 # Addresses and redirect targets, parsed by the vetted crate. 2.5.9 is in ikigai-cli's graph.
 url = "2.5.9"
+# A new member's random id: the system generator, 0.4.4 already in this graph through
+# ikigai-store (oxigraph's rand).
+getrandom = "0.4.4"
+# The id in base32 (RFC 4648), from the vetted encoder rather than one written here. New to this
+# graph: no ikigai crate or dependency already in use encodes base32. No dependencies of its own.
+data-encoding = "2.12"
 
 [dev-dependencies]
 # A loopback TLS server for the real transport's tests, with a key made in the test. The ring

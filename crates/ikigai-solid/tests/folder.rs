@@ -334,13 +334,14 @@ async fn creating_and_deleting_a_member_cut_the_list_and_replacing_it_does_not()
     assert!(cuts.lock().unwrap().is_empty());
     assert_eq!(cached(), vec![true, true]);
 
-    // Deleting it does.
+    // Deleting it does, and cuts the pod's access lists' thread too: its access list went
+    // with it (build item B3, part 2).
     delete(&kernel, &owner, &doc("alice", "notes/a"))
         .await
         .unwrap();
     assert_eq!(
         cuts.lock().unwrap().as_slice(),
-        std::slice::from_ref(&thread)
+        [thread.clone(), "urn:solid:acl:pod:alice".to_string()]
     );
     assert_eq!(cached(), vec![false, false]);
     assert!(members(
