@@ -12,6 +12,7 @@ pub mod address;
 pub mod document;
 pub mod fetch;
 pub mod file;
+pub mod storage;
 
 use oxiri::{Iri, IriRef};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -209,6 +210,29 @@ impl NameMap {
         };
         let address = format!("{}{path}{suffix}", self.roots.get(pod)?);
         (self.name(&address)?.as_str() == name).then_some(address)
+    }
+}
+
+impl NameMap {
+    /// The pod's root address, its canonical host name and its other host names, sorted; `None`
+    /// for a pod the map does not hold. With one owner per path, the shared host is canonical.
+    pub fn hosts(&self, pod: &str) -> Option<(String, String, Vec<String>)> {
+        let root = self.roots.get(pod)?.clone();
+        let canonical = match &self.single_owner {
+            Some(shared) => shared.clone(),
+            None => root
+                .strip_prefix("https://")
+                .and_then(|rest| rest.strip_suffix('/'))
+                .unwrap_or_default()
+                .to_string(),
+        };
+        let aliases = self
+            .hosts
+            .iter()
+            .filter(|(host, of)| of.as_str() == pod && **host != canonical)
+            .map(|(host, _)| host.clone())
+            .collect();
+        Some((root, canonical, aliases))
     }
 }
 

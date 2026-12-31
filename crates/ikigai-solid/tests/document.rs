@@ -915,6 +915,7 @@ async fn a_store_closed_when_idle_opens_again_with_the_document() {
     let limits = Limits {
         max_open: 4,
         idle: Duration::ZERO,
+        ..Limits::default()
     };
     let (documents, kernel) = mount_with(dir.path(), limits);
     let owner = Capability::root();
@@ -957,6 +958,7 @@ async fn at_most_max_open_pod_stores_are_open() {
     let limits = Limits {
         max_open: 1,
         idle: Duration::from_secs(3600),
+        ..Limits::default()
     };
     let (documents, kernel) = mount_with(dir.path(), limits);
     let owner = Capability::root();
@@ -1036,6 +1038,8 @@ fn the_space_passes_ikigai_conformance() {
                 .arg("content", CARD)
                 .arg("content-type", TURTLE),
         )
+        // The pod's storage description (build item B8, ledger #5436).
+        .fixture(Fixture::new("solid-storage-description", Verb::Source).binding("pod", "alice"))
         // Each addition is a new document under a new name, and its answer names it, so two
         // calls never answer alike: the comparison of a body sent inline and by reference
         // cannot be made on the answers. The document sink above pins the body's transports.
@@ -1048,6 +1052,8 @@ fn the_space_passes_ikigai_conformance() {
         // The terms of the W3C Linked Data Platform vocabulary a folder uses, as
         // http://www.w3.org/ns/ldp defines them; the namespace belongs to the W3C.
         .vocabulary(LDP_TERMS)
+        .vocabulary(STORAGE_TERMS)
+        .vocabulary(ikigai_solid::storage::TERMS)
         .live("solid-document")
         .run_blocking(&kernel);
     println!("{report}");
@@ -1064,6 +1070,17 @@ ldp:Container a rdfs:Class ; rdfs:subClassOf ldp:RDFSource .
 ldp:BasicContainer a rdfs:Class ; rdfs:subClassOf ldp:Container .
 ldp:RDFSource a rdfs:Class ; rdfs:subClassOf ldp:Resource .
 ldp:contains a rdf:Property ; rdfs:domain ldp:Container ; rdfs:range ldp:Resource .
+";
+
+/// The excerpts of the vocabularies a pod's storage description uses: the Workspace ontology
+/// (<http://www.w3.org/ns/pim/space>) for `pim:Storage`, and the Solid terms
+/// (<http://www.w3.org/ns/solid/terms>) for `solid:owner`.
+const STORAGE_TERMS: &str = "@prefix pim: <http://www.w3.org/ns/pim/space#> .
+@prefix solid: <http://www.w3.org/ns/solid/terms#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+pim:Storage a rdfs:Class .
+solid:owner a rdf:Property ; rdfs:range <http://xmlns.com/foaf/0.1/Agent> .
 ";
 
 /// Every sentence the mount answers with, exactly, as `ACCESSIBILITY.md` lists them.
