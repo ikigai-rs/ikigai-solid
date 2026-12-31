@@ -976,7 +976,7 @@ async fn at_most_max_open_pod_stores_are_open() {
 
 #[test]
 fn the_space_passes_ikigai_conformance() {
-    use ikigai_conformance::{Fixture, Suite};
+    use ikigai_conformance::{Check, Fixture, Suite};
     let dir = tempfile::tempdir().unwrap();
     let (documents, kernel) = mount(dir.path());
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1027,6 +1027,22 @@ fn the_space_passes_ikigai_conformance() {
             Fixture::new("solid-containment", Verb::Source)
                 .binding("pod", "alice")
                 .binding("path", ""),
+        )
+        // An addition (build item B3, part 2): a document added to the pod's root.
+        .fixture(
+            Fixture::new("solid-addition", Verb::Sink)
+                .binding("pod", "alice")
+                .binding("path", "")
+                .arg("content", CARD)
+                .arg("content-type", TURTLE),
+        )
+        // Each addition is a new document under a new name, and its answer names it, so two
+        // calls never answer alike: the comparison of a body sent inline and by reference
+        // cannot be made on the answers. The document sink above pins the body's transports.
+        .opt_out_check(
+            "solid-addition",
+            Check::BodyInputs,
+            "each addition mints a new name and its answer names it, so no two answers agree",
         )
         .body_space(documents.space())
         // The terms of the W3C Linked Data Platform vocabulary a folder uses, as

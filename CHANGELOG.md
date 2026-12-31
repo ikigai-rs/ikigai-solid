@@ -5,6 +5,20 @@ the release that carries it.
 
 ## Unreleased
 
+- Adding to a folder under a name the server chooses (`ikigai_solid::document`, build item B3,
+  part 2, ledger #5520). A new name, `urn:solid:addition:pod:{pod}:path:{folder}`
+  (`document::addition_name`): `Sink` on it writes a new document in the existing folder and
+  answers `created {name}` (`document::created_name`). The name is the folder's and 128 random
+  bits in lower-case base32, or the `slug` argument when it is one safe segment, free with and
+  without a final slash, and not ending in `.acl`. A `slug` taken while the body
+  arrives gives the server's own name. A `type` of `ldp:Container` or `ldp:BasicContainer` makes a
+  folder. The new document's own name is cut besides its folder's list. Needs Append (or Write) on the folder and on the new name;
+  the action declares the family `urn:cap:solid:*`. **Deleting a document or folder now deletes
+  its access list**, `urn:solid:acl:pod:{pod}:path:{path}` (`document::acl_name`), in the same
+  store update, and cuts `urn:solid:acl:pod:{pod}` (`document::acl_thread`) besides the folder's
+  list. New dependencies: `getrandom` 0.4 (already in the graph through ikigai-store) and
+  `data-encoding` 2.12 (new; no dependencies of its own) for base32. Comments and
+  documents that named ledger #5430 for access lists now name #5432. New sentences are in `ACCESSIBILITY.md`.
 - Folders (`ikigai_solid::document`, build item B3, part 1). A name whose path is empty or
   ends in `/` is a folder. `Source` serves its own triples, `ldp:Container`,
   `ldp:BasicContainer`, `ldp:Resource` and one `ldp:contains` per direct member, in Turtle or
