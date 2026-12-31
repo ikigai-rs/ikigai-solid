@@ -61,6 +61,15 @@
 //! does not end in `.acl`. A `type` of `ldp:Container` or `ldp:BasicContainer` makes a folder.
 //! It answers `created {name}` ([`created_name`]); never replaces a document.
 //!
+//! **The size limit** (build item B8). Every write and delete is counted in its own store update,
+//! before it is committed, with the pod's lock held: the bytes of every quad it changes, a stored
+//! file's own bytes, and every folder it makes or touches. A write that would take the pod past
+//! the limit its storage record holds ([`crate::storage`]) is refused and writes nothing; a
+//! delete gives its room back. The count is worked out from the whole store when it is opened.
+//!
+//! **A refusal writes nothing**, and every endpoint says so ([`Invocation::nothing_written`]),
+//! so a refused write or delete ends nothing a kernel cached.
+//!
 //! **Deleting a document deletes its access list**, `urn:solid:acl:pod:{pod}:path:{path}`
 //! ([`acl_name`]): its named graph and its records in the default graph, in the same store
 //! update, and cuts `urn:solid:acl:pod:{pod}` ([`acl_thread`]).
