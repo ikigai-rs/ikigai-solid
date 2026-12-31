@@ -5,6 +5,28 @@ the release that carries it.
 
 ## Unreleased
 
+- Folders (`ikigai_solid::document`, build item B3, part 1). A name whose path is empty or
+  ends in `/` is a folder. `Source` serves its own triples, `ldp:Container`,
+  `ldp:BasicContainer`, `ldp:Resource` and one `ldp:contains` per direct member, in Turtle or
+  JSON-LD. Every pod's root exists. The list alone is a new name,
+  `urn:solid:containment:pod:{pod}:path:{path}` (`document::containment_name`): worked out from
+  the names in the store, never stored, never written, read with Read on the folder. `Sink` on a
+  folder replaces its own triples; `ldp:contains` about the folder in the body, and a body that
+  is not RDF, are refused. Writing a document makes the missing folders above it in the same
+  store update, and needs Append on the nearest folder that exists and on each missing one.
+  Deleting a folder with members, and deleting the root, are refused. A name with and without
+  its final slash is one name, and nothing is created under a document. A folder's last write
+  changes with its own triples and its list. New: `Documents::on_cut`, which a host gives a
+  function that cuts a golden thread, once for every kernel that mounts the space. Creating or
+  deleting a member cuts its folder's list, and making a folder on the way to a document cuts
+  that folder's own name too, after the pod's lock is released. With it set, folders and lists
+  are answered cacheable. Opening a pod now reads every name in it. **A pod written before this change**
+  gets its folders, and its root, in one store update when it is first opened. The sentence
+  "is a container, and containers are not served yet" is gone; new sentences are in
+  `ACCESSIBILITY.md`.
+- JSON-LD bodies are also checked by ikigai-rdf 0.7.2's `check_json_nesting`, which limits a
+  chain of context terms to 64 (now required: ikigai-rdf 0.7.2). The 768-term count stays.
+
 - Stored files (`ikigai_solid::document` and the new `ikigai_solid::file`, build item B2, part
   2): a `Sink` whose `content-type` is not `text/turtle` or `application/ld+json` keeps the body
   as a file (RDF in a type this server does not read is refused), at most 256 MiB (`file::MAX_FILE_BYTES`), counted as it is read, with nothing kept
@@ -40,7 +62,7 @@ the release that carries it.
   before the parse (`document::MAX_DECLARED_BYTES`); a read no longer parses `if-match` and
   `if-none-match`, so a malformed one does not refuse it. New dependency: serde.
 - The document mount's second round (bounds): a JSON-LD body whose contexts define more than 768
-  terms in total is refused before the parse (a chain of terms overflowed the parser's stack); a
+  terms in total is refused before the parse; a
   body that takes more than 64 MiB once read (term bytes plus 192 per triple) is refused while it
   is read; blank nodes keep their stored labels when served, so reads stay fast and two reads give
   one `ETag`; `if-none-match` compares weakly and a malformed condition is refused; a condition

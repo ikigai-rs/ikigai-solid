@@ -18,7 +18,8 @@ ikigai-core = "0.5.19"
 # 0.7.3 is the version the note measured; `persistent` is the RocksDB backing.
 ikigai-store = { version = "0.7.3", features = ["persistent"] }
 # Turtle: the nesting bound and the serializer. JSON-LD: its nesting bound and its writer.
-ikigai-rdf = { version = "0.7.1", default-features = false }
+# 0.7.2 publishes `check_json_nesting`, which also bounds a chain of JSON-LD context terms.
+ikigai-rdf = { version = "0.7.2", default-features = false }
 ikigai-jsonld = { version = "0.6.3", default-features = false }
 # The parsers ikigai-rdf and ikigai-store already use (oxttl through oxrdfio, oxjsonld).
 oxrdf = "0.3"
