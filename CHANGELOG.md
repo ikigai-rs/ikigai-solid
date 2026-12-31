@@ -5,6 +5,13 @@ the release that carries it.
 
 ## Unreleased
 
+- A write through one kernel now ends what every other kernel mounting the same pods cached on
+  the document's name (ledger #5544). Every `Sink` that writes and every `Delete` that deletes
+  now gives `Documents::on_cut` the document's own name as well, a replace included; before,
+  only an addition did, and the kernel that took the write cut the name only in itself. A
+  cached absence of a document, and a cached folder whose own triples were replaced, no longer
+  outlive the write in another kernel. The kernel that took the write cuts the name twice: one
+  more cut of a thread per write. The documentation of `on_cut` lists every name it is given.
 - **Access lists are read and enforced** (ledger #5432, part 1 of 3; new module
   `ikigai_solid::acl`). A document or folder with its own access list,
   `urn:solid:acl:pod:{pod}:path:{path}`, is governed by it (`own:`); any other by the nearest
