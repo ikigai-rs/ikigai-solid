@@ -65,7 +65,9 @@
 //! before it is committed, with the pod's lock held: the bytes of every quad it changes, a stored
 //! file's own bytes, and every folder it makes or touches. A write that would take the pod past
 //! the limit its storage record holds ([`crate::storage`]) is refused and writes nothing; a
-//! delete gives its room back. The count is worked out from the whole store when it is opened.
+//! delete gives its room back. The count is worked out from the whole store when it is first
+//! needed after the store opens, usually by the pod's first write, and never by a read of a
+//! document.
 //!
 //! **A refusal writes nothing**, and every endpoint says so ([`Invocation::nothing_written`]),
 //! so a refused write or delete ends nothing a kernel cached.
@@ -415,11 +417,12 @@ struct PodStore {
     grants: Mutex<Grants>,
     /// The pod's storage record, as its file holds it. Changed only with `lock` held.
     record: Mutex<crate::storage::Record>,
-    /// The bytes the pod holds, by [`footprint`]: worked out from the whole store when it is
-    /// opened, and moved by each write's own count, with `lock` held, once its update is
-    /// committed. Never written down, so a crash can leave nothing wrong in it: the next opening
-    /// counts again from what the store holds.
-    used: std::sync::atomic::AtomicU64,
+    /// The bytes the pod holds, by [`quad_bytes`]: worked out from the whole store, with `lock`
+    /// held, when it is first needed, and moved by each write's own count, with `lock` held,
+    /// once its update is committed. Never worked out while the store is opened: that holds the
+    /// lock every pod's opening waits for. Never written down, so a crash can leave nothing
+    /// wrong in it: it is counted again from what the store holds.
+    used: std::sync::OnceLock<std::sync::atomic::AtomicU64>,
 }
 
 /// The most scopes the kept grant compositions of one pod may hold in all, each grant counting
@@ -475,24 +478,50 @@ impl PodStore {
             .clone()
     }
 
-    fn used(&self) -> u64 {
-        self.used.load(std::sync::atomic::Ordering::SeqCst)
+    /// The bytes the pod holds. Takes `lock` when they have not been counted since the store
+    /// opened, so it is never called with `lock` held ([`used_locked`](Self::used_locked) is).
+    fn used(&self) -> Result<u64> {
+        if let Some(used) = self.used.get() {
+            return Ok(used.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        let guard = self.lock();
+        let used = self.used_locked(&guard);
+        drop(guard);
+        used
     }
 
-    /// Move the count by a committed write's `change`. Called with `lock` held.
+    /// [`used`](Self::used), with `lock` held, so that no write moves the store under the count.
+    fn used_locked(&self, _lock: &std::sync::MutexGuard<'_, ()>) -> Result<u64> {
+        if let Some(used) = self.used.get() {
+            return Ok(used.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        let used = usage(self.handle()).map_err(storage)?;
+        self.used
+            .get_or_init(|| std::sync::atomic::AtomicU64::new(used));
+        Ok(used)
+    }
+
+    /// Move the count by a committed write's `change`, if the pod has been counted; if not,
+    /// the first count finds the write in the store. Called with `lock` held.
     fn count(&self, change: i64) {
-        let used = self.used();
+        let Some(count) = self.used.get() else {
+            return;
+        };
+        let used = count.load(std::sync::atomic::Ordering::SeqCst);
         let moved = if change < 0 {
             used.saturating_sub(change.unsigned_abs())
         } else {
             used.saturating_add(change.unsigned_abs())
         };
-        self.used.store(moved, std::sync::atomic::Ordering::SeqCst);
+        count.store(moved, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The pod's size limit and the bytes it holds, read with `lock` held.
-    fn room(&self) -> (u64, u64) {
-        (self.record().limit, self.used())
+    /// The most bytes the pod may hold, from its storage record.
+    fn limit(&self) -> u64 {
+        self.record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .limit
     }
 
     fn handle(&self) -> &Arc<Store> {
@@ -877,10 +906,9 @@ impl Documents {
         file::sweep(&content, &all_named).map_err(|e| did_not_open(&e))?;
         // A pod written before folders holds documents and no folders: add them now.
         add_missing_folders(&writer, pod).map_err(|e| did_not_open(&e))?;
-        let used = usage(writer.store()).map_err(|e| did_not_open(&e))?;
         let store = Arc::new(PodStore {
             record: Mutex::new(record),
-            used: std::sync::atomic::AtomicU64::new(used),
+            used: std::sync::OnceLock::new(),
             _store: store,
             writer,
             content,
@@ -941,7 +969,7 @@ impl Documents {
     /// The bytes `pod` holds now, as its size limit counts them (`urn:solid:quota:pod:{pod}`).
     pub fn used(&self, pod: &str) -> Result<u64> {
         self.served_pod(pod)?;
-        Ok(self.pod(pod)?.used())
+        self.pod(pod)?.used()
     }
 
     /// Name `owner` as `pod`'s owner in its storage record, which gives that WebID Control on
@@ -998,8 +1026,9 @@ impl Documents {
         })
     }
 
-    /// Change `pod`'s record with the pod's lock held, refreshing its host names from the map,
-    /// and write it in one step. Every grant worked out from the old one is forgotten.
+    /// Change `pod`'s record with the pod's lock held, refreshing its host names from the map
+    /// and its machine from this mount, and write it in one step. Every grant worked out from
+    /// the old one is forgotten.
     fn change_record(
         &self,
         pod: &str,
@@ -1013,6 +1042,7 @@ impl Documents {
         if let Some((root, canonical, aliases)) = self.inner.map.hosts(pod) {
             (record.root, record.canonical, record.aliases) = (root, canonical, aliases);
         }
+        record.machine.clone_from(&self.inner.machine);
         let directory = self.inner.root.join(pod_directory(pod)?);
         crate::storage::write(&directory, &record)?;
         *pod_store
@@ -2140,7 +2170,9 @@ fn term_bytes(subject: &NamedOrBlankNode, predicate: &NamedNode, object: &Term) 
 }
 
 /// The bytes one stored quad counts for against the pod's size limit: its four terms as
-/// [`term_bytes`] counts them, and, for a stored file's length, the file's bytes too.
+/// [`term_bytes`] counts them, and, for a stored file's length, the file's bytes too. That
+/// length is in the default graph, which only this mount writes; the same predicate in a
+/// document's own triples is only a triple.
 fn quad_bytes(quad: &Quad) -> u64 {
     let graph = match &quad.graph_name {
         GraphName::NamedNode(node) => node.as_str().len(),
@@ -2148,7 +2180,9 @@ fn quad_bytes(quad: &Quad) -> u64 {
         GraphName::DefaultGraph => 0,
     };
     let file = match &quad.object {
-        Term::Literal(literal) if quad.predicate.as_str() == BYTE_LENGTH => {
+        Term::Literal(literal)
+            if quad.predicate.as_str() == BYTE_LENGTH && quad.graph_name.is_default_graph() =>
+        {
             literal.value().parse::<u64>().unwrap_or(0)
         }
         _ => 0,
@@ -2158,13 +2192,19 @@ fn quad_bytes(quad: &Quad) -> u64 {
 }
 
 /// What the document, folder or access list `name` holds against the pod's size limit: every
-/// quad of its graph and every record of it in the default graph (its last write's time, a
-/// stored file's record and that file's bytes).
+/// quad of its graph and [`record_bytes`].
 fn footprint(reads: &impl Reads, name: &NamedNode) -> std::result::Result<u64, StorageError> {
-    let mut total = 0u64;
+    let mut total = record_bytes(reads, name)?;
     for quad in reads.quads(None, None, Some(GraphNameRef::NamedNode(name.as_ref()))) {
         total = total.saturating_add(quad_bytes(&quad?));
     }
+    Ok(total)
+}
+
+/// What the records of `name` in the default graph hold against the pod's size limit: its last
+/// write's time, a stored file's record and that file's bytes.
+fn record_bytes(reads: &impl Reads, name: &NamedNode) -> std::result::Result<u64, StorageError> {
+    let mut total = 0u64;
     for quad in reads.quads(
         Some(name.as_ref().into()),
         None,
@@ -2175,20 +2215,26 @@ fn footprint(reads: &impl Reads, name: &NamedNode) -> std::result::Result<u64, S
     Ok(total)
 }
 
-/// The sum of [`footprint`] over `names`.
-fn footprints<'n>(
+/// What one update changes, against the pod's size limit: everything of each of `whole`, and
+/// the records of each of `folders`. An update that adds or removes a member changes a folder's
+/// records only, and the folder's own triples may be many, so they are not read.
+fn footprints(
     reads: &impl Reads,
-    names: impl IntoIterator<Item = &'n NamedNode>,
+    whole: &[&NamedNode],
+    folders: &[NamedNode],
 ) -> std::result::Result<u64, StorageError> {
     let mut total = 0u64;
-    for name in names {
+    for name in whole {
         total = total.saturating_add(footprint(reads, name)?);
+    }
+    for folder in folders {
+        total = total.saturating_add(record_bytes(reads, folder)?);
     }
     Ok(total)
 }
 
 /// Every byte the pod's store counts against its size limit: [`quad_bytes`] of every quad.
-/// Worked out when the store is opened, so it is right after any crash.
+/// Worked out from what the store holds, so it is right after any crash.
 fn usage(store: &Store) -> std::result::Result<u64, StorageError> {
     let mut total = 0u64;
     for quad in store.quads_for_pattern(None, None, None, None) {
@@ -2204,14 +2250,37 @@ fn change(before: u64, after: u64) -> i64 {
 }
 
 /// Refuse a write that would take the pod past its size limit: `limit` bytes, `used` held,
-/// and this write needs `needs` more.
+/// and this write needs `needs` more, or more than that when its body was not read to the end.
 fn too_large_for_the_pod(pod: &str, limit: u64, used: u64, needs: u64) -> Error {
     Error::OverBudget {
         detail: format!(
             "the write is too large for the pod {pod}, which may hold {limit} bytes and holds \
-             {used}; this write needs {needs} more; nothing was written"
+             {used}; this write needs at least {needs} more; nothing was written"
         ),
     }
+}
+
+/// Refuse a stored file of `len` bytes, or of at least `len` when more of it is still to come,
+/// that cannot fit `target`'s pod now; a replace gives back what the document holds. A check
+/// before the write and without the pod's lock, so that a body that cannot fit is not received:
+/// the update counts exactly.
+fn file_may_fit(pod: &PodStore, target: &Target, len: u64) -> Result<()> {
+    let (limit, used) = (pod.limit(), pod.used()?);
+    // What the document holds is read only when it decides.
+    if used.saturating_add(len) <= limit {
+        return Ok(());
+    }
+    let held = footprint(pod.handle().as_ref(), &target.graph).map_err(storage)?;
+    let grown = change(held, len);
+    if fits(limit, used, grown) {
+        return Ok(());
+    }
+    Err(too_large_for_the_pod(
+        &target.pod,
+        limit,
+        used,
+        grown.unsigned_abs(),
+    ))
 }
 
 /// Whether a write of `change` bytes fits a pod that may hold `limit` and holds `used`. A
@@ -2789,25 +2858,24 @@ impl DocumentEndpoint {
             return Err(file::too_large(len));
         }
         let pod = self.0.pod(&target.pod)?;
-        // The size limit, before the body is read when its length is known; a replace gives
-        // back what the document holds now. The update counts it again, exactly, under the lock.
+        // The size limit, before the body is read when its length is known, and as it is read
+        // when it is not: no more of a body is received than the pod has room for.
         if let Some(len) = body.len_hint() {
-            let (limit, used) = pod.room();
-            let held = footprint(pod.handle().as_ref(), &target.graph).map_err(storage)?;
-            let grown = change(held, len);
-            if !fits(limit, used, grown) {
-                return Err(too_large_for_the_pod(
-                    &target.pod,
-                    limit,
-                    used,
-                    grown.unsigned_abs(),
-                ));
-            }
+            file_may_fit(&pod, target, len)?;
         }
         let mut staged = Staged::new(&pod.content)?;
         let mut chunks = body.into_stream();
+        // What was last found to fit. Asked again each megabyte, since a replace of a large
+        // document in a full pod reads that document each time.
+        let mut may_hold = 0;
         while let Some(chunk) = chunks.next().await {
-            staged.push(&chunk?)?;
+            let chunk = chunk?;
+            let len = staged.len().saturating_add(chunk.len() as u64);
+            if len > may_hold && len <= MAX_FILE_BYTES {
+                file_may_fit(&pod, target, len)?;
+                may_hold = len.saturating_add(1 << 20);
+            }
+            staged.push(&chunk)?;
         }
         drop(chunks);
         let len = staged.len();
@@ -2822,6 +2890,7 @@ impl DocumentEndpoint {
         let graph = target.graph.clone();
         let record_hex = hex.clone();
         let written = self.write_locked(
+            &guard,
             &pod,
             inv,
             target,
@@ -2870,7 +2939,7 @@ impl DocumentEndpoint {
         record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
     ) -> Result<bool> {
         let guard = pod.lock();
-        let written = self.write_locked(pod, inv, target, conditions, folder, new, record);
+        let written = self.write_locked(&guard, pod, inv, target, conditions, folder, new, record);
         drop(guard);
         let (created, threads) = written?;
         self.0.cut(&threads);
@@ -2889,6 +2958,7 @@ impl DocumentEndpoint {
     #[allow(clippy::too_many_arguments)]
     fn write_locked(
         &self,
+        lock: &std::sync::MutexGuard<'_, ()>,
         pod: &PodStore,
         inv: &Invocation<'_>,
         target: &Target,
@@ -2936,15 +3006,12 @@ impl DocumentEndpoint {
         let asked = inv.request.target.as_str().to_string();
         let twin = twin_path(&target.path).map(|twin| target.sibling(&twin));
         let check = Target::parse(&target.name)?;
-        // The size limit counts everything this update changes: the document, and each folder
-        // above it, the ones it makes and the one whose time it moves. Counted in the update,
-        // before it is committed, with the pod's lock held, so no other write moves the count
-        // meanwhile.
-        let (limit, used) = pod.room();
+        // The size limit counts everything this update changes: the document, and of the
+        // folders above it the ones it makes and the one whose time it moves. Counted in the
+        // update, before it is committed, with the pod's lock held, so no other write moves the
+        // count meanwhile.
+        let (limit, used) = (pod.limit(), pod.used_locked(lock)?);
         let pod_key = target.pod.clone();
-        let counted: Vec<NamedNode> = std::iter::once(graph.clone())
-            .chain(above.iter().map(|(folder, _, _)| folder.clone()))
-            .collect();
         type Written = (bool, Option<String>, Vec<String>, i64);
         let written = pod
             .writer
@@ -3016,7 +3083,9 @@ impl DocumentEndpoint {
                 conditions
                     .check(&name, current.as_deref())
                     .map_err(TxError::Refused)?;
-                let before = footprints(txn, &counted)?;
+                let folders: Vec<NamedNode> =
+                    changed.iter().map(NamedNode::new_unchecked).collect();
+                let before = footprints(txn, &[&graph], &folders)?;
                 let old = clear_in(txn, &graph)?;
                 record(txn);
                 txn.insert(&modified_quad(&graph));
@@ -3024,7 +3093,7 @@ impl DocumentEndpoint {
                     touch_in(txn, &NamedNode::new_unchecked(nearest.clone()))?;
                 }
                 insert_folders(txn, &missing);
-                let grown = change(before, footprints(txn, &counted)?);
+                let grown = change(before, footprints(txn, &[&graph], &folders)?);
                 if !fits(limit, used, grown) {
                     return Err(TxError::Refused(too_large_for_the_pod(
                         &pod_key,
@@ -3089,7 +3158,6 @@ impl DocumentEndpoint {
         if conditions.lists_tags() {
             target.require(inv.capability, Mode::Read, &target.region(pod.handle())?)?;
         }
-        let counted = [graph.clone(), acl.clone(), parent.clone()];
         let (old, freed) = pod.writer.write(
             move |txn| -> std::result::Result<(Vec<String>, i64), TxError> {
                 let current = current_in(txn, &graph, conditions.lists_tags(), folder.as_ref())?;
@@ -3113,7 +3181,8 @@ impl DocumentEndpoint {
                 conditions
                     .check(&name, current.as_deref())
                     .map_err(TxError::Refused)?;
-                let before = footprints(txn, &counted)?;
+                let folders = [parent.clone()];
+                let before = footprints(txn, &[&graph, &acl], &folders)?;
                 let old = clear_in(txn, &graph)?;
                 // Solid Protocol 0.11.0, section 5.4: "When a contained resource is deleted,
                 // the server MUST also delete the associated auxiliary resources". Its access
@@ -3122,7 +3191,7 @@ impl DocumentEndpoint {
                 let old_acl = clear_in(txn, &acl)?;
                 touch_in(txn, &parent)?;
                 // A delete gives its room back: never refused for the size limit.
-                let freed = change(before, footprints(txn, &counted)?);
+                let freed = change(before, footprints(txn, &[&graph, &acl], &folders)?);
                 Ok((old.into_iter().chain(old_acl).collect(), freed))
             },
         )?;
@@ -3235,8 +3304,7 @@ impl DocumentEndpoint {
 
 /// Every refusal of a `Sink` or a `Delete` happens before its store update commits, or is
 /// that update's own refusal, so it wrote nothing: the kernel is told, and keeps what it cached
-/// on the name (the folders review, ledger #5436). Without it, anyone refused a write on a
-/// folder would end that folder's cached answer, and the next read would scan the pod again.
+/// on the name (ledger #5436).
 fn wrote_nothing_if_refused<T>(inv: &Invocation<'_>, answer: Result<T>) -> Result<T> {
     if answer.is_err() {
         inv.nothing_written();
@@ -3521,7 +3589,9 @@ impl Grammar for DescriptionGrammar {
 
 /// A pod's storage description (the note's "The storage description"): a view of the pod's
 /// root, its owner and its size limit, worked out when it is read, never stored and never
-/// written. Reading it needs Read on the region that governs the pod's root.
+/// written. Reading it needs Read on the region that governs the pod's root, or Control on both
+/// of the root's regions: while the pod's access lists are refused its owner holds Control and
+/// nothing else, and is the one who must be told why.
 struct DescriptionEndpoint(Documents);
 
 impl DescriptionEndpoint {
@@ -3537,7 +3607,17 @@ impl DescriptionEndpoint {
             name: name.to_string(),
             ..Target::parse(root.graph.as_str())?
         };
-        asked.require_any(inv.capability, Mode::Read, root.graph.as_str())?;
+        // Control on the root's regions is the owner's (or that of someone the lists give it to,
+        // while no refusal stands: `acl::compose` leaves only the owner's when one does).
+        let controls = [
+            Region::Own(root.graph.as_str().to_string()),
+            Region::Inherited(root.graph.as_str().to_string()),
+        ]
+        .iter()
+        .all(|region| permits(inv.capability, Mode::Control, region));
+        if !controls {
+            asked.require_any(inv.capability, Mode::Read, root.graph.as_str())?;
+        }
         let verb = inv.request.verb;
         if verb != Verb::Source {
             return Err(Error::Unsupported {
@@ -3550,8 +3630,10 @@ impl DescriptionEndpoint {
         }
         let base = self.0.known(&root).map_err(|_| not_served())?;
         let face = face(inv.optional_str(ARG_AS)?)?;
-        let region = self.0.region_of(pod, root.graph.as_str())?;
-        asked.require(inv.capability, Mode::Read, &region)?;
+        if !controls {
+            let region = self.0.region_of(pod, root.graph.as_str())?;
+            asked.require(inv.capability, Mode::Read, &region)?;
+        }
         let store = self.0.pod(pod)?;
         let record = store.record();
         let storage = NamedNode::new_unchecked(base);
@@ -3577,22 +3659,18 @@ impl DescriptionEndpoint {
             NamedNode::new_unchecked(SIZE_LIMIT),
             number(record.limit),
         ));
-        triples.push(Triple::new(
-            storage.clone(),
-            NamedNode::new_unchecked(SIZE_USED),
-            number(store.used()),
-        ));
+        // What the pod holds moves by the exact size of each write, so it would tell a reader of
+        // the root when a document they may not read was written, and how long it is. Why the
+        // pod's lists give nobody anything names the lists. Both are for who controls the root.
+        if controls {
+            triples.push(Triple::new(
+                storage.clone(),
+                NamedNode::new_unchecked(SIZE_USED),
+                number(store.used()?),
+            ));
+        }
         drop(store);
-        // Why the pod's lists give nobody anything names the lists, so it is the owner's
-        // alone. While a refusal stands, only the owner's grant holds Control on the root's
-        // regions (`acl::compose`), so Control there is the owner's mark.
-        let owner = [
-            Region::Own(root.graph.as_str().to_string()),
-            Region::Inherited(root.graph.as_str().to_string()),
-        ]
-        .iter()
-        .all(|region| permits(inv.capability, Mode::Control, region));
-        if owner {
+        if controls {
             if let Some(refusal) = self.0.grant(pod, crate::acl::Agent::Public)?.refused {
                 triples.push(Triple::new(
                     storage,
@@ -3623,12 +3701,12 @@ impl Endpoint for DescriptionEndpoint {
         Description::new("solid-storage-description")
             .title("A Solid pod's storage description")
             .summary(
-                "The pod's root as a pim:Storage, its owner (solid:owner), its size limit and \
-                 the bytes it holds, worked out when it is read; never stored and never written. \
-                 For a caller with Control on the pod's root, also why the pod's access lists \
-                 give nobody anything, when they do not. Source serves it as text/turtle (the \
-                 default) or application/ld+json, and needs urn:cap:solid:read on the region \
-                 that governs the pod's root.",
+                "The pod's root as a pim:Storage, its owner (solid:owner) and its size limit, \
+                 worked out when it is read; never stored and never written. For a caller with \
+                 Control on the pod's root, also the bytes it holds, and why the pod's access \
+                 lists give nobody anything, when they do not. Source serves it as text/turtle \
+                 (the default) or application/ld+json, and needs urn:cap:solid:read on the region \
+                 that governs the pod's root, or urn:cap:solid:control on the root.",
             )
             .verb(Verb::Source)
             .output(TURTLE)
@@ -3636,7 +3714,9 @@ impl Endpoint for DescriptionEndpoint {
             .action(
                 ActionSpec::new(Verb::Source)
                     .summary("describe a pod's storage")
-                    .requires("urn:cap:solid:read:*")
+                    // Read or Control. A kernel's floor cannot say "either", so the family is
+                    // the one both share, as an addition's is; the mount checks the modes.
+                    .requires("urn:cap:solid:*")
                     .input(
                         ArgSpec::new("pod")
                             .summary("the pod's key")
@@ -3876,6 +3956,33 @@ mod tests {
             refused.to_string(),
             "unavailable: all 1 open pod stores are in use; try again shortly"
         );
+    }
+
+    /// Opening a store holds the lock every pod's opening waits for, so what the pod holds is
+    /// not counted then: a read leaves it uncounted, and the first write counts it.
+    #[test]
+    fn a_read_does_not_count_what_the_pod_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = NameMap::by_host(&[("alice", "alice.pods.example", &[][..])]).unwrap();
+        let documents = Documents::new(map, dir.path()).unwrap();
+        let kernel = ikigai_core::Kernel::new(Arc::new(documents.space()));
+        let issue = |request| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let owner = Capability::root();
+            let answer = kernel.issue(request, &owner);
+            runtime.unwrap().block_on(answer).unwrap()
+        };
+        let name = |path: &str| Iri::parse(format!("{DOCUMENT_PREFIX}alice:path:{path}")).unwrap();
+        issue(ikigai_core::Request::new(Verb::Source, name("")));
+        let pod = documents.pod("alice").unwrap();
+        assert!(pod.used.get().is_none());
+        issue(
+            ikigai_core::Request::new(Verb::Sink, name("card"))
+                .with_arg(ARG_CONTENT, ArgRef::Inline(b"<#a> <#b> <#c> .".to_vec()))
+                .with_arg(ARG_CONTENT_TYPE, ArgRef::Inline(TURTLE.into())),
+        );
+        assert!(pod.used.get().is_some());
+        assert_eq!(pod.used().unwrap(), usage(pod.handle()).unwrap());
     }
 
     /// A write holds the pod's lock for as long as its update takes. A reader that waited for

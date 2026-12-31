@@ -266,7 +266,7 @@ access, which this request does not have`, the same words whether the document e
 - for the operator, at start: `invalid argument `machine`: the machine name "{name}" is not a
   valid DNS name` (`a_machine_name_must_be_a_dns_name`);
 - `over budget: the write is too large for the pod {pod}, which may hold {limit} bytes and holds
-  {used}; this write needs {size} more; nothing was written`
+  {used}; this write needs at least {size} more; nothing was written`
   (`the_size_limit_is_counted_before_the_write_and_a_delete_gives_it_back`,
   `the_folders_a_write_makes_count_against_the_limit`);
 - `unsupported: {name} is a pod's storage description, which the server works out from the
@@ -274,7 +274,7 @@ access, which this request does not have`, the same words whether the document e
 - a description refused uses the existing `{name} needs read access, which this request does not
   have`, the same words for a pod that is not served
   (`another_pods_owner_is_refused_the_description_without_learning_what_exists`);
-- the description is a Turtle or JSON-LD face, data for apps; for the owner only, it carries why
+- the description is a Turtle or JSON-LD face, data for apps; for a caller with Control on the root, it carries why
   the pod's access lists give nobody anything as a literal, in the access lists' own sentences
   above (`a_refused_access_list_is_described_to_the_owner_only`);
 - for the operator, not pinned: `too long: a pod's storage record may take at most 65536 bytes,

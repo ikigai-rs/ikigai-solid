@@ -19,15 +19,16 @@ the release that carries it.
   before it is committed: the document, a stored file's bytes, access lists and every folder the
   write makes, so a deep, long name is counted for each folder name it stores. A write past the
   limit is refused, `over budget:`, and writes nothing; a delete gives its room back. The count
-  (`Documents::used`) is worked out from the store each time it opens, never written down. The
-  storage description, `urn:solid:storage-description:pod:{pod}`, serves the root as a
-  `pim:Storage`, its owner, its limit and what it holds, and, to the owner only, why the pod's
-  access lists give nobody anything. `Documents::links` gives the door each answer's `Link`
-  relations. `Limits` has a new field, `pod_bytes`. New sentences are in `ACCESSIBILITY.md`.
-- **A refused write or delete keeps what the kernel cached** (ledger #5436, from the folders
-  review). Every refusal of a `Sink` or a `Delete`, by the document, folder-list, addition or
-  description endpoint, now calls `Invocation::nothing_written`: before, anyone refused a write
-  on a folder ended that folder's cached answer, and the next read scanned the pod again.
+  (`Documents::used`) is worked out from the store by the first write after it opens, never
+  written down. A pod that already holds more than the default limit keeps it, and refuses to
+  grow until `Documents::set_limit`. The storage description,
+  `urn:solid:storage-description:pod:{pod}`, serves the root as a `pim:Storage`, its owner and
+  its limit, and, to a caller with Control on the root, what the pod holds and why its access
+  lists give nobody anything. `Documents::links` gives the door each answer's `Link` relations.
+  `Limits` has a new field, `pod_bytes`. New sentences are in `ACCESSIBILITY.md`.
+- **A refused write or delete keeps what the kernel cached** (ledger #5436). Every refusal of a
+  `Sink` or a `Delete`, by the document, folder-list, addition or description endpoint, now calls
+  `Invocation::nothing_written`.
 - A write through one kernel now ends what every other kernel mounting the same pods cached on
   the document's name (ledger #5544). Every `Sink` that writes and every `Delete` that deletes
   now gives `Documents::on_cut` the document's own name as well, a replace included; before,

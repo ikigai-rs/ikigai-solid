@@ -213,16 +213,19 @@ Build item B8 (ledger #5436).
   folders above it it makes or touches, so a write with a very long, deep name is counted for
   every folder name it stores. Access lists count as well. A write that would pass the limit is
   refused (`over budget:`, for the door's `507 Insufficient Storage`) and writes nothing. A stored
-  file whose length is known is refused before its bytes are read. A delete, a smaller replace
+  file is refused before its bytes are read when its length is known, and otherwise as soon as
+  it has more than the pod has room for. A delete, a smaller replace
   and anything that does not grow the pod always go, also past a limit you lowered. The count is
-  never written down: it is worked out from the whole store each time the store opens, so a crash
-  cannot leave it wrong. `Documents::used` gives it.
+  never written down: it is worked out from the whole store by the first write after the store
+  opens, so a crash cannot leave it wrong. `Documents::used` gives it.
 - **The storage description**, `urn:solid:storage-description:pod:{pod}`: a view, Turtle or
-  JSON-LD, of the pod's root as a `pim:Storage`, its owner (`solid:owner`), its limit and what it
-  holds (`urn:solid:term:size-limit-bytes`, `urn:solid:term:size-used-bytes`, defined in
-  `storage::TERMS`). Reading it needs Read on the region that governs the root. When the pod's
-  access lists give nobody anything, a caller with Control on the root's regions (only the
-  owner, while that stands) also gets why (`urn:solid:term:access-lists-refused`).
+  JSON-LD, of the pod's root as a `pim:Storage`, its owner (`solid:owner`) and its limit
+  (`urn:solid:term:size-limit-bytes`). Reading it needs Read on the region that governs the root,
+  or Control on both of the root's regions, which is all the owner holds while the pod's access
+  lists give nobody anything. A caller with that Control also gets what the pod holds
+  (`urn:solid:term:size-used-bytes`), which moves with every write, private ones included, and why
+  the lists give nobody anything, when they do not (`urn:solid:term:access-lists-refused`). The
+  terms are defined in `storage::TERMS`.
   `Documents::links` gives the door each answer's `Link` relations: the description for every
   name in the pod, and for the root also `type` `pim:Storage` and `solid:owner`.
 
@@ -298,9 +301,9 @@ read (access lists, ledger #5432). So this server is not yet an LDN receiver.
 - Stored files: a sweep of a pod's content store runs when its store opens, under the lock that
   covers every pod's opening, so a pod with very many files opens more slowly and delays other
   pods' first requests meanwhile.
-- The size limit: a pod's store is read whole each time it opens, to count what it holds; a pod
-  of many documents opens more slowly, under the lock that covers every pod's opening. Two
-  documents with the same bytes share them on disk, and each is counted for them.
+- The size limit: the first write after a pod's store opens reads the whole store, to count
+  what it holds, and the pod's other writes wait for it. Uploads still arriving are not counted
+  until they are written. Two documents with the same bytes share them on disk, and each is counted for them.
 - The storage description lists no notification services yet (build item B9).
 - Stored files: on a system other than Unix, a reader that opened a file before it was deleted
   is not promised the whole of it.

@@ -182,13 +182,17 @@ pub fn read(directory: &Path, pod: &str) -> Result<Option<Record>> {
     // serde_json refuses nesting deeper than 128 by itself.
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|e| failed(pod, "a pod's storage record is not JSON", &e))?;
-    let format = value.get("format").and_then(Value::as_u64).ok_or_else(|| {
-        failed(
-            pod,
-            "a pod's storage record has no format",
-            &"no whole number at `format`",
-        )
-    })?;
+    let format = value
+        .get("format")
+        .and_then(Value::as_u64)
+        .filter(|format| *format > 0)
+        .ok_or_else(|| {
+            failed(
+                pod,
+                "a pod's storage record has no format",
+                &"no whole number of at least 1 at `format`",
+            )
+        })?;
     if format > FORMAT {
         tracing::error!(
             pod,
@@ -246,7 +250,7 @@ pub fn write(directory: &Path, record: &Record) -> Result<()> {
 
 /// This crate's own terms that a pod's storage description uses, `urn:solid:term:`, as
 /// Turtle: the size limit and the bytes held, and why the pod's access lists give nobody
-/// anything (shown to the owner only).
+/// anything (shown, as the bytes held are, only to who controls the root).
 pub const TERMS: &str = "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .

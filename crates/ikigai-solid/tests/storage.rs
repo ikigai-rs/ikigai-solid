@@ -5,13 +5,20 @@
 //! <https://solidproject.org/TR/2024/protocol-20240512>), section 4.1, "Storage Resource".
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ikigai_core::{ArgRef, Capability, Error, Iri, Kernel, Representation, Request, Verb};
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use ikigai_core::{
+    ArgRef, Body, Bytes, Capability, Endpoint, Error, Exact, Invocation, Iri, Kernel, ReprType,
+    Representation, Request, Verb,
+};
 use ikigai_solid::acl::{Agent, Refusal};
 use ikigai_solid::document::{
-    acl_name, description_name, Documents, Limits, Mode, Region, ACCESS_LISTS_REFUSED, PIM_STORAGE,
-    REL_STORAGE_DESCRIPTION, SIZE_LIMIT, SIZE_USED, SOLID_OWNER, TURTLE,
+    acl_name, addition_name, description_name, Documents, Limits, Mode, Region,
+    ACCESS_LISTS_REFUSED, PIM_STORAGE, REL_STORAGE_DESCRIPTION, SIZE_LIMIT, SIZE_USED, SOLID_OWNER,
+    TURTLE,
 };
 use ikigai_solid::storage::{self, Record, DEFAULT_POD_BYTES, FORMAT, MAX_OWNER_BYTES};
 use ikigai_solid::NameMap;
@@ -267,6 +274,7 @@ async fn a_record_that_does_not_read_is_not_served() {
     for (case, body) in [
         ("not JSON", b"{ not json".to_vec()),
         ("another pod's", br#"{"format":1,"pod":"bob","owner":null,"limits":{"bytes":1},"root":"https://bob.pods.example/","hosts":{"canonical":"bob.pods.example","aliases":[]},"machine":"m","store":"store"}"#.to_vec()),
+        ("format 0", br#"{"format":0,"pod":"alice","owner":null,"limits":{"bytes":1},"root":"https://alice.pods.example/","hosts":{"canonical":"alice.pods.example","aliases":[]},"machine":"m","store":"store"}"#.to_vec()),
         ("too large", vec![b' '; storage::MAX_RECORD_BYTES as usize + 1]),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -618,6 +626,9 @@ async fn the_description_and_its_links() {
     // as part of the storage description resource." "Storage description statements include
     // the properties: rdf:type A class whose URI is http://www.w3.org/ns/pim/space#Storage."
     let answer = get(&kernel, &readers("alice"), &description).await.unwrap();
+    let controlled = get(&kernel, &every_mode("alice"), &description)
+        .await
+        .unwrap();
     let storage = "<https://alice.pods.example/>".to_string();
     let used = documents.used("alice").unwrap();
     let number = |n: u64| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
@@ -637,12 +648,15 @@ async fn the_description_and_its_links() {
             SIZE_LIMIT.to_string(),
             number(DEFAULT_POD_BYTES),
         ),
-        (storage.clone(), SIZE_USED.to_string(), number(used)),
     ];
-    let mut got = triples(&answer);
-    got.sort();
-    expected.sort();
-    assert_eq!(got, expected);
+    let sorted = |mut triples: Vec<(String, String, String)>| {
+        triples.sort();
+        triples
+    };
+    assert_eq!(sorted(triples(&answer)), sorted(expected.clone()));
+    // What the pod holds is told only to who controls the root.
+    expected.push((storage.clone(), SIZE_USED.to_string(), number(used)));
+    assert_eq!(sorted(triples(&controlled)), sorted(expected));
     // A view: it cannot be written.
     assert_eq!(
         said(put(&kernel, &every_mode("alice"), &description, TURTLE, b"").await),
@@ -723,17 +737,6 @@ async fn a_refused_access_list_is_described_to_the_owner_only() {
     let refusal: Refusal = grant.refused.clone().unwrap();
     // The owner's grant: Control on every region, and nothing else, while the refusal stands.
     let owner = Capability::scoped(grant.scopes.iter().cloned().collect::<Vec<_>>());
-    let reader = Capability::scoped(
-        grant
-            .scopes
-            .iter()
-            .cloned()
-            .chain([
-                Region::Inherited(doc("alice", "")).scope(Mode::Read),
-                Region::Own(doc("alice", "")).scope(Mode::Read),
-            ])
-            .collect::<Vec<_>>(),
-    );
     let refused_in = |repr: &Representation| {
         triples(repr)
             .into_iter()
@@ -742,10 +745,9 @@ async fn a_refused_access_list_is_described_to_the_owner_only() {
             .collect::<Vec<_>>()
     };
     let description = description_name("alice");
-    // Reading the description needs Read on the root, which the owner's grant alone lacks
-    // while the pod fails closed.
-    assert!(get(&kernel, &owner, &description).await.is_err());
-    let answer = get(&kernel, &reader, &description).await.unwrap();
+    // The owner's grant has no Read while the pod fails closed, and the owner reads it so.
+    assert!(!grant.scopes.iter().any(|scope| scope.contains(":read:")));
+    let answer = get(&kernel, &owner, &description).await.unwrap();
     let sentence = refusal.to_string();
     assert!(sentence.contains("acl:condition"), "{sentence}");
     assert_eq!(refused_in(&answer), vec![format!("{sentence:?}")]);
@@ -766,4 +768,166 @@ fn a_machine_name_must_be_a_dns_name() {
         refused.to_string(),
         "invalid argument `machine`: the machine name \"bad host\" is not a valid DNS name"
     );
+}
+
+/// What a reader of the root learns does not move with a write they may not read: neither when
+/// it was made nor how long it is.
+#[tokio::test]
+async fn a_reader_of_the_root_learns_nothing_of_a_write_they_may_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_documents, kernel, _) = wired(dir.path());
+    let description = description_name("alice");
+    let before = said(get(&kernel, &readers("alice"), &description).await);
+    put(
+        &kernel,
+        &every_mode("alice"),
+        &doc("alice", "private/diary"),
+        "text/plain",
+        &[b'x'; 12_345],
+    )
+    .await
+    .unwrap();
+    let after = said(get(&kernel, &readers("alice"), &description).await);
+    assert!(before.contains("size-limit-bytes"), "{before}");
+    assert_eq!(before, after);
+}
+
+/// Only a stored file's own record counts a file's bytes: the same predicate among a document's
+/// triples counts as a triple, before and after the store is opened again.
+#[tokio::test]
+async fn a_documents_own_triples_count_only_as_triples() {
+    let dir = tempfile::tempdir().unwrap();
+    let alice = every_mode("alice");
+    let body = b"<#a> <urn:solid:term:byte-length> 1000000 .";
+    let (documents, kernel, _) = wired(dir.path());
+    put(&kernel, &alice, &doc("alice", "n"), TURTLE, body)
+        .await
+        .unwrap();
+    let used = documents.used("alice").unwrap();
+    assert!(used < 1_000, "{used}");
+    drop((documents, kernel));
+    let (documents, _kernel, _) = wired(dir.path());
+    assert_eq!(documents.used("alice").unwrap(), used);
+}
+
+/// Every record this mount writes names its own machine, a pod's that came from another
+/// machine included.
+#[test]
+fn a_changed_record_names_this_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let on = |machine| Documents::on_machine(map(), dir.path(), Limits::default(), machine);
+    let first = on("pods-1.example").unwrap().record("alice").unwrap();
+    assert_eq!(first.machine, "pods-1.example");
+    let changed = on("pods-2.example")
+        .unwrap()
+        .set_owner("alice", ALICE_ID)
+        .unwrap();
+    assert_eq!(changed.machine, "pods-2.example");
+}
+
+const UPLOAD: &str = "urn:x:upload";
+
+/// An upload of 100 MiB whose length is not known before it is read, counting the MiB taken.
+struct Upload(Arc<AtomicU64>);
+
+#[async_trait]
+impl Endpoint for Upload {
+    async fn invoke(&self, _inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        Err(Error::Endpoint("read as a body only".to_string()))
+    }
+
+    async fn invoke_body(
+        &self,
+        _inv: &Invocation<'_>,
+    ) -> ikigai_core::Result<Representation<Body>> {
+        let taken = Arc::clone(&self.0);
+        let stream = futures_util::stream::iter(0..100).map(move |_| {
+            taken.fetch_add(1, Ordering::SeqCst);
+            Ok(Bytes::from(vec![7u8; 1 << 20]))
+        });
+        Ok(Representation::from_body(
+            ReprType::new("application/octet-stream"),
+            Body::once(stream),
+        ))
+    }
+}
+
+/// A stored file whose length is not known is refused once it has more than the pod has room
+/// for, and not after all of it was received.
+#[tokio::test]
+async fn a_file_of_unknown_length_is_read_no_further_than_the_room_there_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let documents = Documents::new(map(), dir.path()).unwrap();
+    let taken = Arc::new(AtomicU64::new(0));
+    let space = documents
+        .space()
+        .bind(Exact::new(UPLOAD), Upload(Arc::clone(&taken)));
+    let kernel = Kernel::new(Arc::new(space));
+    documents.set_limit("alice", 2 << 20).unwrap();
+    let film = request(Verb::Sink, &doc("alice", "film"))
+        .with_arg("content", ArgRef::Reference(Iri::parse(UPLOAD).unwrap()));
+    let refused = kernel
+        .issue(
+            arg(film, "content-type", b"video/mp4"),
+            &every_mode("alice"),
+        )
+        .await;
+    assert!(said(refused).starts_with("over budget: the write is too large for the pod alice,"));
+    let taken = taken.load(Ordering::SeqCst);
+    assert!(taken < 5, "{taken} MiB read");
+}
+
+/// One caller's writes, deletes and additions, chosen by `seed`.
+async fn many_writes(kernel: &Kernel, seed: u64) {
+    let alice = every_mode("alice");
+    let names = [
+        "", "a", "a/", "a/b", "a/b/", "a/b/c", "d/", "d/e", "d/f/g/h", "x",
+    ];
+    let mut state = seed;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % n as u64).unwrap()
+    };
+    for _ in 0..80 {
+        let name = doc("alice", names[next(names.len())]);
+        let size = next(400);
+        let triples = format!("<#a> <urn:x:p> \"{}\", \"b\", \"b\" .", "z".repeat(size));
+        // Refusals (a conflict, a pod that is full) are part of what is tried.
+        let _ = match next(4) {
+            0 => put(kernel, &alice, &name, "image/png", &vec![1; size * 7]).await,
+            1 => delete(kernel, &alice, &name).await,
+            2 => match addition_name(&name) {
+                Some(name) => put(kernel, &alice, &name, TURTLE, triples.as_bytes()).await,
+                None => continue,
+            },
+            _ => put(kernel, &alice, &name, TURTLE, triples.as_bytes()).await,
+        };
+    }
+}
+
+/// After many writes at once, refused ones included, the count a pod keeps is the one worked
+/// out from its store, and it never passes the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_count_kept_is_the_count_of_the_store() {
+    for limit in [DEFAULT_POD_BYTES, 9_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let (documents, kernel, _) = wired(dir.path());
+        documents.set_limit("alice", limit).unwrap();
+        let tasks: Vec<_> = (1..=4)
+            .map(|seed| {
+                let kernel = Arc::clone(&kernel);
+                tokio::spawn(async move { many_writes(&kernel, seed * 7919).await })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let kept = documents.used("alice").unwrap();
+        assert!(kept <= limit, "{kept}");
+        drop((documents, kernel));
+        let (documents, _kernel, _) = wired(dir.path());
+        assert_eq!(documents.used("alice").unwrap(), kept);
+    }
 }
