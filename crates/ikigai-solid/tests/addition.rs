@@ -528,12 +528,27 @@ async fn deleting_a_resource_deletes_its_acl_and_cuts_the_acl_thread() {
         ..Limits::default()
     };
     let (documents, kernel, cuts) = wired(dir.path(), limits);
+    // Since ledger #5432 a document with its own list is governed by it (`own:`), so the root's
+    // `inherited:` Write no longer reaches `notes/a` or `notes/b/`: the delete runs with Write
+    // on their own regions as well, as their lists would grant it.
+    let can_delete = Capability::scoped(
+        [Mode::Read, Mode::Append, Mode::Write, Mode::Control]
+            .iter()
+            .flat_map(|mode| {
+                [
+                    Region::Inherited(ALICE_ROOT.to_string()).scope(*mode),
+                    Region::Own(ALICE_ROOT.to_string()).scope(*mode),
+                    Region::Own(doc("alice", "notes/a")).scope(*mode),
+                    Region::Own(doc("alice", "notes/b/")).scope(*mode),
+                ]
+            }),
+    );
     for path in ["notes/a", "notes/b/"] {
         cuts.lock().unwrap().clear();
         kernel
             .issue(
                 Request::new(Verb::Delete, Iri::parse(doc("alice", path)).unwrap()),
-                &alice_all(),
+                &can_delete,
             )
             .await
             .unwrap();
@@ -785,4 +800,64 @@ async fn a_folder_deleted_while_the_body_arrives_is_not_made_again() {
         get(&kernel, &folder).await,
         Err(Error::NotFound(_))
     ));
+}
+
+/// Ledger #5432: a list put into the pod's store (as `fill` does, since nothing writes one
+/// through the server yet) makes its subject's region govern it and what lies below it.
+/// Web Access Control 1.0.0, "Access Objects": "The acl:default predicate denotes the container
+/// resource whose Authorization can be applied to a resource lower in the collection
+/// hierarchy."
+#[tokio::test]
+async fn a_list_in_the_store_decides_the_governing_region() {
+    let dir = tempfile::tempdir().unwrap();
+    fill(
+        dir.path(),
+        "alice",
+        &["notes/", "notes/x", "pics/y"],
+        &["notes/"],
+    );
+    let (_documents, kernel, _cuts) = wired(dir.path(), Limits::default());
+    let read = |region: Region| Capability::scoped([region.scope(Mode::Read)]);
+    let root_read = read(Region::Inherited(ALICE_ROOT.to_string()));
+    let notes_read = read(Region::Inherited(doc("alice", "notes/")));
+    let source = |path: &str| Request::new(Verb::Source, Iri::parse(doc("alice", path)).unwrap());
+    // The root's inherited Read stops at `notes/`, which has its own list.
+    assert!(matches!(
+        kernel.issue(source("notes/x"), &root_read).await,
+        Err(Error::Denied(_))
+    ));
+    assert!(kernel.issue(source("pics/y"), &root_read).await.is_ok());
+    // `notes/`'s inherited Read reaches what is in it, and not the folder itself or `pics/`.
+    assert!(kernel.issue(source("notes/x"), &notes_read).await.is_ok());
+    assert!(matches!(
+        kernel.issue(source("pics/y"), &notes_read).await,
+        Err(Error::Denied(_))
+    ));
+    // Another pod's owner is refused in the same words whether the document exists or not,
+    // and nothing of alice's pod is opened for the refusal.
+    let bob = Capability::scoped(
+        [Mode::Read, Mode::Append, Mode::Write, Mode::Control]
+            .iter()
+            .flat_map(|mode| {
+                let root = doc("bob", "");
+                [
+                    Region::Inherited(root.clone()).scope(*mode),
+                    Region::Own(root).scope(*mode),
+                ]
+            }),
+    );
+    for (there, missing) in [("notes/x", "notes/nothing"), ("pics/y", "pics/nothing")] {
+        let a = kernel
+            .issue(source(there), &bob)
+            .await
+            .unwrap_err()
+            .to_string();
+        let b = kernel
+            .issue(source(missing), &bob)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(a.replace(there, "_"), b.replace(missing, "_"));
+        assert!(!a.contains("exist"), "{a}");
+    }
 }

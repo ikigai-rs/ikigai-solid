@@ -31,9 +31,11 @@
 //!
 //! **Who may** (the note's "Scopes keyed by the governing region"). A request is checked as the
 //! (region, mode) pairs it needs, each as the exact scope
-//! `urn:cap:solid:{mode}:inherited:{container}` or `urn:cap:solid:{mode}:own:{resource}`. Until
-//! access lists are read (ledger #5432), every document is governed by its pod's root container
-//! ([`governing_region`] is the one place that decides it). Write includes Append.
+//! `urn:cap:solid:{mode}:inherited:{container}` or `urn:cap:solid:{mode}:own:{resource}`. A
+//! resource with its own access list is governed by it, any other by the nearest folder above
+//! it with one, else by the root ([`crate::acl::governing_region`], ledger #5432). Each check
+//! first runs before any store is opened, on every region that could govern the name, and then
+//! on the exact one once the store says which lists it holds. Write includes Append.
 //!
 //! | Verb | Needs |
 //! |---|---|
@@ -107,8 +109,9 @@ pub fn addition_name(folder: &str) -> Option<String> {
     (path.is_empty() || path.ends_with('/')).then(|| format!("{ADDITION_PREFIX}{rest}"))
 }
 
-/// Every access list's name starts with this, then `{pod}:path:{the path it governs}`. A pod's
-/// access lists are not read yet (ledger #5432); deleting a document deletes its list.
+/// Every access list's name starts with this, then `{pod}:path:{the path it governs}`. A list
+/// decides the region that governs its subject ([`crate::acl`]); deleting a document deletes
+/// its list.
 pub const ACL_PREFIX: &str = "urn:solid:acl:pod:";
 
 /// The name of the access list of the document or folder named `document`; `None` for a name
@@ -254,12 +257,27 @@ impl Region {
     }
 }
 
-/// The region that governs `name`, a document or container of `pod`.
-///
-/// Access lists are not read yet (ledger #5432), so every resource of a pod is governed by the
-/// pod's root container, `urn:solid:document:pod:{pod}:path:`. #5432 replaces only this.
-pub fn governing_region(pod: &str, _name: &str) -> Region {
-    Region::Inherited(format!("{DOCUMENT_PREFIX}{pod}:path:"))
+/// The region that governs `name`, a document or folder of `pod`, given which access lists the
+/// pod's store holds: its own list's, else the nearest folder above it with one, else the
+/// root's ([`crate::acl::governing_region`]). A list is held when its name has a last write's
+/// time in the store's default graph, as a document's does.
+fn governing_region(store: &Store, pod: &str, name: &str) -> Result<Region> {
+    let mut failed = None;
+    let region = crate::acl::governing_region(pod, name, |list| {
+        match exists_in(store, list) {
+            Ok(held) => held,
+            Err(e) => {
+                failed.get_or_insert(e);
+                // A list that cannot be looked up is taken as held: the region it would
+                // govern is the narrower one, and the request fails below anyway.
+                true
+            }
+        }
+    });
+    match failed {
+        Some(e) => Err(storage(e)),
+        None => Ok(region),
+    }
 }
 
 /// Whether `capability` grants `mode` on `region`. Write includes Append: Web Access Control
@@ -513,6 +531,23 @@ impl Documents {
         before - open.len()
     }
 
+    /// The region that governs `name` in `pod`. A pod with no directory yet holds no list, so
+    /// its root governs everything and nothing is opened or made for it; any other pod's store
+    /// is opened to look. `pod` must be one the map holds.
+    fn region_of(&self, pod: &str, name: &str) -> Result<Region> {
+        let open = self
+            .inner
+            .open
+            .lock()
+            .expect("pod stores lock")
+            .contains_key(pod);
+        if !open && !self.inner.root.join(pod_directory(pod)?).exists() {
+            return Ok(crate::acl::governing_region(pod, name, |_| false));
+        }
+        let store = self.pod(pod)?;
+        governing_region(store.handle(), pod, name)
+    }
+
     /// The pod's store, opened if it is not open. `pod` must be one the map holds.
     fn pod(&self, pod: &str) -> Result<Arc<PodStore>> {
         let now = Instant::now();
@@ -590,9 +625,10 @@ impl Documents {
     /// read, before existence is told; `Ok(None)` when it does not exist. A read never changes it.
     pub fn last_modified(&self, capability: &Capability, name: &str) -> Result<Option<SystemTime>> {
         let target = Target::parse(name)?;
-        target.require(capability, Mode::Read, &target.region())?;
+        target.require_any(capability, Mode::Read, target.graph.as_str())?;
         self.known(&target)?;
         let pod = self.pod(&target.pod)?;
+        target.require(capability, Mode::Read, &target.region(pod.handle())?)?;
         Ok(modified(pod.handle(), &target.graph)?.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)))
     }
 
@@ -670,8 +706,26 @@ impl Target {
         self.path.is_empty()
     }
 
-    fn region(&self) -> Region {
-        governing_region(&self.pod, self.graph.as_str())
+    /// The region that governs this target, from what `store` holds.
+    fn region(&self, store: &Store) -> Result<Region> {
+        governing_region(store, &self.pod, self.graph.as_str())
+    }
+
+    /// Refuse, before any store is opened, unless `capability` grants `mode` on some region
+    /// that could govern `name`. The exact region is checked once the store is open.
+    fn require_any(&self, capability: &Capability, mode: Mode, name: &str) -> Result<()> {
+        if crate::acl::candidate_regions(&self.pod, name)
+            .iter()
+            .any(|region| permits(capability, mode, region))
+        {
+            Ok(())
+        } else {
+            self.require(
+                capability,
+                mode,
+                &crate::acl::candidate_regions(&self.pod, name)[0],
+            )
+        }
     }
 
     /// The container the document is a member of.
@@ -681,10 +735,6 @@ impl Target {
             self.pod,
             parent_path(&self.path)
         )
-    }
-
-    fn container_region(&self) -> Region {
-        governing_region(&self.pod, &self.container())
     }
 
     /// The name of a document or folder of the same pod at `path`.
@@ -2308,11 +2358,11 @@ impl DocumentEndpoint {
             .into_iter()
             .map(|path| {
                 let folder = target.sibling(path);
-                let region = governing_region(&target.pod, &folder);
+                let region = governing_region(pod.handle(), &target.pod, &folder)?;
                 let document = twin_path(path).map(|twin| target.sibling(&twin));
-                (NamedNode::new_unchecked(folder), region, document)
+                Ok((NamedNode::new_unchecked(folder), region, document))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let twin = twin_path(&target.path).map(|twin| target.sibling(&twin));
         let check = Target::parse(&target.name)?;
         // The kernel cuts the name a `Sink` was sent to. An addition is sent to the folder's
@@ -2490,13 +2540,28 @@ impl DocumentEndpoint {
         // Every check that does not depend on what the pod holds comes first, in this order:
         // the caller's authority, then whether this server serves the name at all. Neither
         // opens a store, so neither can tell whether the document exists.
-        let region = target.region();
+        // The exact governing region depends on which lists the pod holds, so here it is checked
+        // on every region that could govern the name; the exact one is checked below, once
+        // the name is known to be served and the store is open.
+        let needs: &[(Mode, bool)] = match verb {
+            Verb::Source => &[(Mode::Read, false)],
+            Verb::Sink => &[(Mode::Write, false)],
+            Verb::Delete => &[(Mode::Write, false), (Mode::Write, true)],
+            _ => &[],
+        };
+        let container = target.container();
+        let of = |on_container: bool| -> &str {
+            if on_container {
+                &container
+            } else {
+                target.graph.as_str()
+            }
+        };
         match verb {
-            Verb::Source => target.require(inv.capability, Mode::Read, &region)?,
-            Verb::Sink => target.require(inv.capability, Mode::Write, &region)?,
-            Verb::Delete => {
-                target.require(inv.capability, Mode::Write, &region)?;
-                target.require(inv.capability, Mode::Write, &target.container_region())?;
+            Verb::Source | Verb::Sink | Verb::Delete => {
+                for (mode, on_container) in needs {
+                    target.require_any(inv.capability, *mode, of(*on_container))?;
+                }
             }
             other => {
                 return Err(Error::Unsupported {
@@ -2516,9 +2581,18 @@ impl DocumentEndpoint {
             Conditions::of(inv)?
         };
         if conditions.lists_tags() {
-            target.require(inv.capability, Mode::Read, &region)?;
+            target.require_any(inv.capability, Mode::Read, target.graph.as_str())?;
         }
         let base = self.0.known(&target)?;
+        // The exact checks, on the regions the pod's lists make govern.
+        for (mode, on_container) in needs {
+            let region = self.0.region_of(&target.pod, of(*on_container))?;
+            target.require(inv.capability, *mode, &region)?;
+        }
+        if conditions.lists_tags() {
+            let region = self.0.region_of(&target.pod, target.graph.as_str())?;
+            target.require(inv.capability, Mode::Read, &region)?;
+        }
         // Solid Protocol 0.11.0, section 5.4: "When a DELETE request targets storage's root
         // container or its associated ACL resource, the server MUST respond with the 405 status
         // code."
@@ -2717,7 +2791,7 @@ impl ContainmentEndpoint {
         let target = Target::parse_list(inv.request.target.as_str())?;
         let verb = inv.request.verb;
         // Read on the folder first, for every verb, so a refusal never says whether it exists.
-        target.require(inv.capability, Mode::Read, &target.region())?;
+        target.require_any(inv.capability, Mode::Read, target.graph.as_str())?;
         if verb != Verb::Source {
             return Err(Error::Unsupported {
                 verb: Some(verb),
@@ -2729,6 +2803,10 @@ impl ContainmentEndpoint {
             });
         }
         let base = self.0.known(&target)?;
+        {
+            let pod = self.0.pod(&target.pod)?;
+            target.require(inv.capability, Mode::Read, &target.region(pod.handle())?)?;
+        }
         let folder = FolderView {
             base,
             pod: target.pod.clone(),
@@ -2841,14 +2919,9 @@ impl AdditionEndpoint {
         // resource as a member of a container resource, the server MUST match an Authorization
         // allowing the acl:Append or acl:Write access privilege (as needed by the operation)
         // on the resource to be created."
-        let folder_region = folder.region();
-        folder.require(inv.capability, Mode::Append, &folder_region)?;
+        folder.require_any(inv.capability, Mode::Append, folder.graph.as_str())?;
         let placeholder = format!("{}{}", folder.graph.as_str(), "new");
-        folder.require(
-            inv.capability,
-            Mode::Append,
-            &governing_region(&folder.pod, &placeholder),
-        )?;
+        folder.require_any(inv.capability, Mode::Append, &placeholder)?;
         if verb != Verb::Sink {
             return Err(Error::Unsupported {
                 verb: Some(verb),
@@ -2869,6 +2942,7 @@ impl AdditionEndpoint {
             Some(LDP_CONTAINER | LDP_BASIC_CONTAINER)
         );
         let pod = self.0.pod(&folder.pod)?;
+        folder.require(inv.capability, Mode::Append, &folder.region(pod.handle())?)?;
         let suffix = if container { "/" } else { "" };
         if !exists_in(pod.handle().as_ref(), folder.graph.as_str()).map_err(storage)? {
             return Err(folder_missing(folder.graph.as_str()));
@@ -2888,13 +2962,13 @@ impl AdditionEndpoint {
                     .map(|url| (name, url));
             }
         }
-        drop(pod);
         let own =
             Target::parse(&folder.sibling(&format!("{}{}{suffix}", folder.path, minted_id()?)))?;
         // Refused in the words of the request's own target, never the chosen name.
         for name in hinted.iter().map(|(name, _)| name).chain([&own]) {
-            folder.require(inv.capability, Mode::Append, &name.region())?;
+            folder.require(inv.capability, Mode::Append, &name.region(pod.handle())?)?;
         }
+        drop(pod);
         // None when the own name would be longer than the name map serves; a short `Slug` may
         // still fit.
         let own_base = self.0.inner.map.url(own.graph.as_str());

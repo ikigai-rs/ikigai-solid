@@ -5,6 +5,19 @@ the release that carries it.
 
 ## Unreleased
 
+- **Access lists are read and enforced** (ledger #5432, part 1 of 3; new module
+  `ikigai_solid::acl`). A document or folder with its own access list,
+  `urn:solid:acl:pod:{pod}:path:{path}`, is governed by it (`own:`); any other by the nearest
+  folder above it that has one (`inherited:`); the root otherwise. Every read, write, delete,
+  addition and folder list now checks that region, after a check before any store is opened that
+  the caller holds the mode on some region that could govern the name. **A pod with no list
+  behaves as before**; in a pod with lists, a scope on the root's `inherited:` region no longer
+  reaches below a folder with a list of its own. `acl::translate` reads one list's Turtle
+  (at most 256 KiB, 4096 triples and 256 authorizations) for one agent; `acl::compose` reads
+  every list of a pod (at most 1024), fails the whole pod closed on any list that does not parse
+  or uses a refused feature, any `acl:condition` included, and adds the owner's Control on every
+  region. `acl::grant_name` names the composition. Nothing can write a list through the server
+  yet (part 2). New sentences are in `ACCESSIBILITY.md`.
 - Adding to a folder under a name the server chooses (`ikigai_solid::document`, build item B3,
   part 2, ledger #5520). A new name, `urn:solid:addition:pod:{pod}:path:{folder}`
   (`document::addition_name`): `Sink` on it writes a new document in the existing folder and
