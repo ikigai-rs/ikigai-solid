@@ -314,7 +314,7 @@ async fn creating_and_deleting_a_member_cut_the_list_and_replacing_it_does_not()
         .unwrap();
     assert_eq!(
         cuts.lock().unwrap().as_slice(),
-        std::slice::from_ref(&thread)
+        [thread.clone(), doc("alice", "notes/a")]
     );
     assert_eq!(cached(), vec![false, false]);
     assert_eq!(
@@ -325,23 +325,29 @@ async fn creating_and_deleting_a_member_cut_the_list_and_replacing_it_does_not()
         vec![at("notes/a")]
     );
 
-    // Replacing it does not: the list and the folder stay cached.
+    // Replacing it does not: the list and the folder stay cached. Only the document's own
+    // name is given, for every kernel to cut (ledger #5544).
     fill().await;
     cuts.lock().unwrap().clear();
     put(&kernel, &owner, &doc("alice", "notes/a"), TURTLE, "")
         .await
         .unwrap();
-    assert!(cuts.lock().unwrap().is_empty());
+    assert_eq!(cuts.lock().unwrap().as_slice(), [doc("alice", "notes/a")]);
     assert_eq!(cached(), vec![true, true]);
 
-    // Deleting it does, and cuts the pod's access lists' thread too: its access list went
-    // with it (build item B3, part 2).
+    // Deleting it does, and cuts the document's own name and the pod's access lists' thread
+    // too: its access list went with it (build item B3, part 2).
+    cuts.lock().unwrap().clear();
     delete(&kernel, &owner, &doc("alice", "notes/a"))
         .await
         .unwrap();
     assert_eq!(
         cuts.lock().unwrap().as_slice(),
-        [thread.clone(), "urn:solid:acl:pod:alice".to_string()]
+        [
+            thread.clone(),
+            doc("alice", "notes/a"),
+            "urn:solid:acl:pod:alice".to_string()
+        ]
     );
     assert_eq!(cached(), vec![false, false]);
     assert!(members(
@@ -361,7 +367,8 @@ async fn creating_and_deleting_a_member_cut_the_list_and_replacing_it_does_not()
         [
             thread.clone(),
             list("alice", "notes/x/"),
-            doc("alice", "notes/x/")
+            doc("alice", "notes/x/"),
+            doc("alice", "notes/x/y")
         ]
     );
 }
@@ -1058,4 +1065,103 @@ async fn a_pod_written_before_folders_gets_them_once_and_whole() {
         })
         .collect();
     assert_eq!(times, again);
+}
+
+/// Answers what a document holds, or "absent", and is cached: any resource built on a
+/// document.
+struct Shows(String);
+
+#[async_trait::async_trait]
+impl ikigai_core::Endpoint for Shows {
+    async fn invoke(&self, inv: &ikigai_core::Invocation<'_>) -> Result<Representation, Error> {
+        let held = match inv.source(&Iri::parse(self.0.clone()).unwrap()).await {
+            Ok(repr) => repr.bytes.to_vec(),
+            Err(Error::NotFound(_)) => b"absent".to_vec(),
+            Err(other) => return Err(other),
+        };
+        let plain = ikigai_core::ReprType::new("text/plain");
+        Ok(Representation::new(plain, held).cacheable())
+    }
+
+    fn name(&self) -> &str {
+        "shows"
+    }
+}
+
+/// Two kernels mount one set of pods, each wired. A write by a document's own name through
+/// one ends what the other cached on that name (ledger #5544): a document's absence, a folder
+/// before its own triples are replaced, and a folder before it is deleted. A document that is
+/// not a folder is answered uncached, so only its absence can be cached.
+#[tokio::test]
+async fn a_write_through_one_kernel_ends_what_another_cached() {
+    let owner = Capability::root();
+    let titled = |title: &str| format!("<> <urn:x:title> \"{title}\" .");
+    let mut stale = Vec::new();
+    for (case, path, before, after) in [
+        ("a cached absence", "notes/x", None, Some(CARD.to_string())),
+        (
+            "a cached folder after a replace",
+            "notes/",
+            Some(titled("Notes")),
+            Some(titled("Old notes")),
+        ),
+        (
+            "a cached folder after a delete",
+            "notes/",
+            Some(titled("Notes")),
+            None,
+        ),
+    ] {
+        let name = doc("alice", path);
+        let dir = tempfile::tempdir().unwrap();
+        let documents = Documents::new(map(), dir.path()).unwrap();
+        let kernel = || {
+            let space = documents
+                .space()
+                .bind(ikigai_core::Exact::new("urn:x:shows"), Shows(name.clone()));
+            let kernel = Arc::new(Kernel::new(Arc::new(space)));
+            let weak = Arc::downgrade(&kernel);
+            documents.on_cut(move |thread| {
+                if let Some(kernel) = weak.upgrade() {
+                    kernel.cut(thread);
+                }
+            });
+            kernel
+        };
+        let (a, b) = (kernel(), kernel());
+        if let Some(body) = &before {
+            put(&b, &owner, &name, TURTLE, body).await.unwrap();
+        }
+        let shows = |kernel: Arc<Kernel>| {
+            let owner = owner.clone();
+            async move { said(get(&kernel, &owner, "urn:x:shows", None).await) }
+        };
+        let cached = shows(a.clone()).await;
+        assert!(
+            a.is_cached(&request(Verb::Source, "urn:x:shows"), &owner),
+            "{case}: kernel A cached what it showed"
+        );
+        match &after {
+            Some(body) => drop(put(&b, &owner, &name, TURTLE, body).await.unwrap()),
+            None => drop(delete(&b, &owner, &name).await.unwrap()),
+        }
+        let fresh = shows(b.clone()).await;
+        // Kernel B cut the name twice, once as the kernel and once through the hook: what it
+        // answers next is filed after both, and cached as usual where it can be (a document
+        // that is not a folder is answered uncached).
+        let can_cache = path.ends_with('/') || after.is_none();
+        assert_eq!(
+            b.is_cached(&request(Verb::Source, "urn:x:shows"), &owner),
+            can_cache,
+            "{case}: kernel B caches again after its own write"
+        );
+        assert_ne!(cached, fresh, "{case}: the write changed what is shown");
+        let seen = shows(a.clone()).await;
+        if seen != fresh {
+            stale.push(format!(
+                "{case}: kernel A still shows {seen:?}, not {fresh:?}"
+            ));
+        }
+    }
+    assert!(stale.is_empty(), "{stale:#?}");
 }

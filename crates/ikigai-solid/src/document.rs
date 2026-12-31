@@ -27,7 +27,9 @@
 //! out from the names in the store when it is read, and is never stored or written. Writing a
 //! document creates the folders above it that are missing, in the same store update. The list's
 //! golden thread is its own name; a write that creates or deletes a member cuts it through the
-//! hook a host gives [`Documents::on_cut`], since an endpoint cannot cut a thread itself.
+//! hook a host gives [`Documents::on_cut`], since an endpoint cannot cut a thread itself. Every
+//! write gives that hook the document's own name too, so that every kernel mounting the pods
+//! cuts it, not only the one that took the write.
 //!
 //! **Who may** (the note's "Scopes keyed by the governing region"). A request is checked as the
 //! (region, mode) pairs it needs, each as the exact scope
@@ -387,8 +389,8 @@ struct Slot {
     used: Instant,
 }
 
-/// What a host gives [`Documents::on_cut`]: called with each golden thread a write changed
-/// besides the kernel's own (a folder's list of members).
+/// What a host gives [`Documents::on_cut`]: called with each golden thread a write changed,
+/// the name it was sent to included, since the kernel cuts that only in itself.
 type Cut = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct Inner {
@@ -452,11 +454,21 @@ impl Documents {
     }
 
     /// Give the mount the host's way to cut a golden thread, usually
-    /// `move |thread| kernel.cut(thread)` through a weak reference to the kernel. A write that
-    /// creates or deletes a member of a folder calls it with the folder's list's name once the
-    /// store update is written, and with the name of each folder the write made on the way. An
-    /// addition also gives the new document's name, and a delete [`acl_thread`].
-    /// It is called after the pod's lock is released, before the write is answered.
+    /// `move |thread| kernel.cut(thread)` through a weak reference to the kernel. It is called
+    /// once for each name below, after the store update is written and the pod's lock is
+    /// released, before the write is answered:
+    ///
+    /// - every `Sink` that writes, a replace included: the document's own name (for an
+    ///   addition, the new document's, not the addition name the `Sink` was sent to); when it
+    ///   creates the document, also the list of its nearest folder that existed, the list and
+    ///   the name of each folder the write made on the way, and, when the document is a
+    ///   folder, its own list;
+    /// - every `Delete` that deletes: the list of the document's folder, the document's own
+    ///   list when it is a folder, the document's own name, and [`acl_thread`].
+    ///
+    /// A write that is refused gives nothing. The kernel that took the write cuts the name it
+    /// was sent to as well, so a document's own name is cut twice there: the second cut finds
+    /// nothing filed since the first but an answer a concurrent read filed in between.
     ///
     /// Call it once for **every** kernel that mounts [`space`](Self::space), a rebuilt one
     /// included: each is cut on every write. Until it is called, a folder and its list are
@@ -2315,9 +2327,6 @@ impl DocumentEndpoint {
             .collect();
         let twin = twin_path(&target.path).map(|twin| target.sibling(&twin));
         let check = Target::parse(&target.name)?;
-        // The kernel cuts the name a `Sink` was sent to. An addition is sent to the folder's
-        // addition name, so the new document's own name is cut here.
-        let added = conditions.create_only;
         let written = pod.writer.write(
             move |txn| -> std::result::Result<(bool, Option<String>, Vec<String>), TxError> {
                 if let Some(within) = &conditions.within {
@@ -2409,9 +2418,10 @@ impl DocumentEndpoint {
                 if created {
                     threads.extend(containment_name(target.graph.as_str()));
                 }
-                if added {
-                    threads.push(target.graph.as_str().to_string());
-                }
+                // The kernel cuts the name a `Sink` was sent to only in itself, and an addition
+                // is sent to the folder's addition name: the document's own name is given to
+                // every kernel here (ledger #5544).
+                threads.push(target.graph.as_str().to_string());
                 Ok((created, threads))
             }
             Err(error) => {
@@ -2477,6 +2487,9 @@ impl DocumentEndpoint {
             .iter()
             .filter_map(|folder| containment_name(folder))
             .collect();
+        // The kernel cuts the name a `Delete` was sent to only in itself: every kernel is
+        // given it here (ledger #5544).
+        threads.push(target.graph.as_str().to_string());
         // Every cached composition of the pod's access lists is worked out again.
         threads.push(acl_thread(&target.pod));
         self.0.cut(&threads);
