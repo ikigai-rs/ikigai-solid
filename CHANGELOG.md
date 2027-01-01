@@ -17,7 +17,13 @@ the release that carries it.
   documents; the owner's WebID written `<urn:solid:template:owner>`). A pod that holds anything
   but its empty root is refused, `conflict:`, with nothing changed; a template that does not
   parse, or an update that fails part way (the size limit included), leaves no documents and the
-  record's owner as it was. New sentences are in `ACCESSIBILITY.md`.
+  record's owner as it was. Every link in the shipped template is relative to its own document
+  (`<../settings/prefs.ttl>`, `pim:storage <../>`), so it stays in the pod where pods share a
+  host. Before the store is opened, a start refuses a template whose access lists the server
+  would refuse, that has no root list or whose root list does not give the owner Control; a
+  body the door would refuse (`ldp:contains` about a folder, one that cannot be served as
+  JSON-LD); a body that still holds the owner's placeholder; and, for a template built in Rust
+  too, more than 64 documents or a path twice. New sentences are in `ACCESSIBILITY.md`.
 - **Each pod has a storage record, a size limit and a storage description** (build item B8,
   ledger #5436; new module `ikigai_solid::storage`). The record, `urn:solid:storage:pod:{pod}`,
   is a file beside the pod's store, `storage.json`: format `1`, the owner's WebID, the size

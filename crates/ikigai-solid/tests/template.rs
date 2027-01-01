@@ -544,3 +544,413 @@ async fn the_template_sentences() {
         "invalid argument `template`: the template holds 65 documents, and at most 64 are read"
     );
 }
+
+// ---- Second round (ledger #5443, 2027-01-01) ----
+
+fn entry(path: &str, turtle: &str) -> ikigai_solid::template::Entry {
+    ikigai_solid::template::Entry {
+        path: path.to_string(),
+        turtle: turtle.to_string(),
+    }
+}
+
+/// The standard template with the document at `path` replaced (or added) by `turtle`.
+fn with(path: &str, turtle: Option<&str>) -> Template {
+    let mut template = Template::standard();
+    template.documents.retain(|d| d.path != path);
+    if let Some(turtle) = turtle {
+        template.documents.push(entry(path, turtle));
+    }
+    template
+}
+
+/// Every IRI in a stored document stays in its pod: the links the template writes are checked
+/// on a map that gives each pod a host and on one where pods share a host
+/// (`https://home.example/alice/`), where a link to `/settings/...` would leave the pod.
+async fn links_stay_in_the_pod(map: NameMap, root: &str, host: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let documents =
+        Documents::on_machine(map, dir.path(), Limits::default(), "pods-1.example").unwrap();
+    let kernel = Arc::new(Kernel::new(Arc::new(documents.space())));
+    documents
+        .start_pod("alice", ALICE_ID, &Template::standard())
+        .unwrap();
+    let alice = capability(&documents, "alice", Agent::WebId(ALICE_ID));
+    let card = get(&kernel, &alice, &doc("alice", "profile/card"))
+        .await
+        .unwrap();
+    let pim = "http://www.w3.org/ns/pim/space#";
+    assert!(
+        has(&card, ALICE_ID, &format!("{pim}storage"), root),
+        "{root}"
+    );
+    assert!(has(
+        &card,
+        ALICE_ID,
+        &format!("{pim}preferencesFile"),
+        &format!("{root}settings/prefs.ttl")
+    ));
+    assert!(has(
+        &card,
+        ALICE_ID,
+        &format!("{SOLID}publicTypeIndex"),
+        &format!("{root}settings/publicTypeIndex.ttl")
+    ));
+    let prefs = get(&kernel, &alice, &doc("alice", "settings/prefs.ttl"))
+        .await
+        .unwrap();
+    assert!(has(
+        &prefs,
+        ALICE_ID,
+        &format!("{SOLID}privateTypeIndex"),
+        &format!("{root}settings/privateTypeIndex.ttl")
+    ));
+    // The documents as they are stored; the access lists, which the kernel does not serve yet,
+    // read as `start_pod` reads them, against their own address.
+    for entry in &Template::standard().documents {
+        let found = if entry.path.ends_with(".acl") {
+            RdfParser::from_format(RdfFormat::Turtle)
+                .with_base_iri(format!("{root}{}", entry.path))
+                .unwrap()
+                .for_slice(entry.turtle.as_bytes())
+                .map(|quad| {
+                    let quad = quad.unwrap();
+                    (
+                        quad.subject.to_string(),
+                        String::new(),
+                        quad.object.to_string(),
+                    )
+                })
+                .collect()
+        } else {
+            triples(
+                &get(&kernel, &alice, &doc("alice", &entry.path))
+                    .await
+                    .unwrap(),
+            )
+        };
+        for (s, _, o) in found {
+            for term in [s, o] {
+                if term.starts_with(&format!("<https://{host}/")) {
+                    assert!(
+                        term.starts_with(&format!("<{root}")),
+                        "{} links {term}, outside {root}",
+                        entry.path
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Point 1: the template's links are relative to each document, never to the host's root.
+#[tokio::test]
+async fn the_shipped_links_stay_in_the_pod_on_either_map() {
+    links_stay_in_the_pod(map(), "https://alice.pods.example/", "alice.pods.example").await;
+    links_stay_in_the_pod(
+        NameMap::single_owner("home.example", &["alice", "bob"]).unwrap(),
+        "https://home.example/alice/",
+        "home.example",
+    )
+    .await;
+}
+
+/// Point 2: a template's access lists are run through the composition a pod's grant is made
+/// by, for the owner without the Control the record gives, before the store is opened. Web
+/// Access Control 1.0.0, section 4.2: "An ACL resource MUST contain at least one
+/// Authorization"; a list the server refuses gives nobody anything, so a pod started with one
+/// would be its owner's to fix, with nothing to read or write.
+#[tokio::test]
+async fn a_template_whose_access_lists_are_refused_is_not_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, _kernel) = wired(dir.path());
+    let acl = "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n";
+    let owner_all =
+        "acl:agent <urn:solid:template:owner>; acl:mode acl:Read, acl:Write, acl:Control";
+    let cases: Vec<(Template, String)> = vec![
+        (
+            with(".acl", None),
+            "invalid argument `template`: the template holds no access list for the pod's \
+             root, \".acl\"; nothing was written"
+                .to_string(),
+        ),
+        (
+            with(".acl", Some("")),
+            "invalid argument `template`: the template's path \".acl\" does not give the owner \
+             Control of the pod's root; nothing was written"
+                .to_string(),
+        ),
+        (
+            with(
+                ".acl",
+                Some(&format!(
+                    "{acl}<#o> a acl:Authorization; {owner_all}; acl:accessTo <./>; \
+                     acl:origin <https://app.example>."
+                )),
+            ),
+            "invalid argument `template`: the template's path \".acl\" is an access list this \
+             server refuses: the access list urn:solid:acl:pod:alice:path: uses acl:origin in \
+             <https://alice.pods.example/.acl#o>, which this server refuses; nothing was written"
+                .to_string(),
+        ),
+        (
+            with(
+                ".acl",
+                Some(&format!(
+                    "{acl}<#o> a acl:Authorization; {owner_all}; acl:accessTo <profile/>."
+                )),
+            ),
+            "invalid argument `template`: the template's path \".acl\" is an access list this \
+             server refuses: the access list urn:solid:acl:pod:alice:path: uses acl:accessTo \
+             naming another resource in <https://alice.pods.example/.acl#o>, which this server \
+             refuses; nothing was written"
+                .to_string(),
+        ),
+        (
+            with(
+                ".acl",
+                Some(&format!("{acl}<#o> {owner_all}; acl:accessTo <./>.")),
+            ),
+            "invalid argument `template`: the template's path \".acl\" is an access list this \
+             server refuses: the access list urn:solid:acl:pod:alice:path: uses an acl: \
+             property outside an acl:Authorization in <https://alice.pods.example/.acl#o>, \
+             which this server refuses; nothing was written"
+                .to_string(),
+        ),
+        (
+            with(
+                "profile/card.acl",
+                Some(&format!(
+                    "{acl}<#o> a acl:Authorization; {owner_all}; acl:accessTo <card>; \
+                     acl:origin <https://app.example>."
+                )),
+            ),
+            "invalid argument `template`: the template's path \"profile/card.acl\" is an \
+             access list this server refuses: the access list \
+             urn:solid:acl:pod:alice:path:profile/card uses acl:origin in \
+             <https://alice.pods.example/profile/card.acl#o>, which this server refuses; \
+             nothing was written"
+                .to_string(),
+        ),
+        (
+            with(
+                ".acl",
+                Some(&format!(
+                    "{acl}<#o> a acl:Authorization; acl:agent <urn:solid:template:owner>; \
+                     acl:accessTo <./>; acl:default <./>; acl:mode acl:Read, acl:Write."
+                )),
+            ),
+            "invalid argument `template`: the template's path \".acl\" does not give the owner \
+             Control of the pod's root; nothing was written"
+                .to_string(),
+        ),
+    ];
+    for (template, sentence) in cases {
+        let refused = documents
+            .start_pod("alice", ALICE_ID, &template)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(refused, sentence);
+        assert!(!dir.path().join("alice").exists(), "{sentence}");
+    }
+}
+
+/// Point 4: a start makes the two checks the door makes on a body. Solid Protocol 0.11.0,
+/// section 5.3: "Servers MUST NOT allow HTTP PUT or PATCH on a container to update its
+/// containment triples"; and a stored document is served as JSON-LD too.
+#[tokio::test]
+async fn a_start_checks_a_body_as_the_door_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, _kernel) = wired(dir.path());
+    let ghost = with(
+        "settings/",
+        Some("<> <http://www.w3.org/ns/ldp#contains> <ghost>."),
+    );
+    assert_eq!(
+        documents
+            .start_pod("alice", ALICE_ID, &ghost)
+            .unwrap_err()
+            .to_string(),
+        "invalid argument `template`: the template's path \"settings/\" says ldp:contains \
+         about a folder, whose members the server lists; nothing was written"
+    );
+    let json = with(
+        "settings/data",
+        Some(
+            "<> <http://example.org/v> \"{not json\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>.",
+        ),
+    );
+    let refused = documents
+        .start_pod("alice", ALICE_ID, &json)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.starts_with(
+            "invalid argument `template`: the template's path \"settings/data\" cannot be \
+             served as application/ld+json: "
+        ),
+        "{refused}"
+    );
+    assert!(!dir.path().join("alice").exists());
+}
+
+/// Point 6: after the owner is put in, a body that still holds the placeholder, anywhere and in
+/// any spelling, is refused.
+#[tokio::test]
+async fn a_placeholder_left_in_a_body_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, _kernel) = wired(dir.path());
+    for turtle in [
+        "<> <urn:solid:template:owner> <#a>.",
+        "<> <#p> \"x\"^^<urn:solid:template:owner>.",
+        "<> <#p> <<( <urn:solid:template:owner> <#q> <#r> )>>.",
+        "<> <#p> <<( <#s> <#q> <urn:solid:template:owner> )>>.",
+        "<> <#p> <URN:solid:template:owner>.",
+        "<URN:SOLID:template:owner> <#p> <#o>.",
+        "<> <#p> <urn:solid:template:owner#x>.",
+    ] {
+        let refused = documents
+            .start_pod("alice", ALICE_ID, &with("settings/left", Some(turtle)))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refused,
+            "invalid argument `template`: the template's path \"settings/left\" still holds \
+             the owner's placeholder <urn:solid:template:owner> where it is not replaced; \
+             nothing was written",
+            "{turtle}"
+        );
+    }
+    assert!(!dir.path().join("alice").exists());
+}
+
+/// Point 7: the bounds `from_json` keeps hold for a template built in Rust too.
+#[tokio::test]
+async fn a_template_built_in_rust_is_bounded_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, _kernel) = wired(dir.path());
+    let twice = with("settings/prefs.ttl", Some("<> <#a> <#b>."));
+    let mut twice = twice;
+    twice.documents.push(entry("settings/prefs.ttl", ""));
+    assert_eq!(
+        documents
+            .start_pod("alice", ALICE_ID, &twice)
+            .unwrap_err()
+            .to_string(),
+        "invalid argument `template`: the template holds the path \"settings/prefs.ttl\" more \
+         than once"
+    );
+    let mut many = Template::standard();
+    for i in 0..64 {
+        many.documents.push(entry(&format!("many/d{i}"), ""));
+    }
+    assert_eq!(
+        documents
+            .start_pod("alice", ALICE_ID, &many)
+            .unwrap_err()
+            .to_string(),
+        format!(
+            "invalid argument `template`: the template holds {} documents, and at most 64 are \
+             read",
+            many.documents.len()
+        )
+    );
+    assert!(!dir.path().join("alice").exists());
+}
+
+// Point 3: four faults, each caught by its own test.
+
+const A: &str = "https://alice.example/#me";
+
+fn open(path: &Path) -> Documents {
+    Documents::on_machine(
+        NameMap::by_host(&[("alice", "a.example", &[][..])]).unwrap(),
+        path,
+        Limits::default(),
+        "m.example",
+    )
+    .unwrap()
+}
+
+/// A refused start puts the old record back on disk, not only in memory.
+#[test]
+fn a_refused_start_puts_the_record_back_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let documents = open(dir.path());
+    documents
+        .set_limit("alice", documents.used("alice").unwrap() + 64)
+        .unwrap();
+    documents
+        .start_pod("alice", A, &Template::standard())
+        .unwrap_err();
+    drop(documents);
+    assert_eq!(open(dir.path()).record("alice").unwrap().owner, None);
+}
+
+/// A grant composition kept before the start is forgotten by it.
+#[test]
+fn a_start_forgets_the_grants_asked_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let documents = open(dir.path());
+    documents.record("alice").unwrap();
+    assert!(documents
+        .grant("alice", Agent::Public)
+        .unwrap()
+        .scopes
+        .is_empty());
+    documents
+        .start_pod("alice", A, &Template::standard())
+        .unwrap();
+    assert!(!documents
+        .grant("alice", Agent::Public)
+        .unwrap()
+        .scopes
+        .is_empty());
+}
+
+/// A start moves the pod's byte count by what it wrote: the count kept equals one made again
+/// from the store.
+#[test]
+fn a_start_moves_the_byte_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let documents = open(dir.path());
+    documents.used("alice").unwrap();
+    documents
+        .start_pod("alice", A, &Template::standard())
+        .unwrap();
+    let used = documents.used("alice").unwrap();
+    drop(documents);
+    assert_eq!(open(dir.path()).used("alice").unwrap(), used);
+}
+
+/// A start cuts what a kernel kept of the pod: the root's listing and a document read before.
+#[tokio::test]
+async fn a_start_cuts_what_was_read_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let documents = open(dir.path());
+    let kernel = Arc::new(Kernel::new(Arc::new(documents.space())));
+    let weak = Arc::downgrade(&kernel);
+    documents.on_cut(move |thread| {
+        if let Some(kernel) = weak.upgrade() {
+            kernel.cut(thread);
+        }
+    });
+    documents.record("alice").unwrap();
+    let card = doc("alice", "profile/card");
+    let read = Capability::scoped(vec![
+        Region::Own(doc("alice", "")).scope(Mode::Read),
+        Region::Own(card.clone()).scope(Mode::Read),
+        Region::Inherited(doc("alice", "")).scope(Mode::Read),
+    ]);
+    let list = "urn:solid:containment:pod:alice:path:";
+    assert!(get(&kernel, &read, &card).await.is_err());
+    let _ = get(&kernel, &read, list).await.unwrap();
+    documents
+        .start_pod("alice", A, &Template::standard())
+        .unwrap();
+    assert!(
+        !get(&kernel, &read, list).await.unwrap().bytes.is_empty(),
+        "list"
+    );
+    assert!(get(&kernel, &read, &card).await.is_ok(), "card");
+}

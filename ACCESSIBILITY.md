@@ -298,12 +298,26 @@ unless another test is named; none repeats a body, and each names the template's
   document refusals);
 - `invalid argument `template`: the template's path "{path}" holds a body over the size of a
   document` (not pinned: it needs a 16 MiB body);
+- `invalid argument `template`: the template's path "{path}" is an access list this server
+  refuses: {the access list's refusal sentence, above}; nothing was written`,
+  `invalid argument `template`: the template holds no access list for the pod's root, ".acl";
+  nothing was written` and `invalid argument `template`: the template's path "{path}" does not
+  give the owner Control of the pod's root; nothing was written`
+  (`a_template_whose_access_lists_are_refused_is_not_started`);
+- `invalid argument `template`: the template's path "{path}" says ldp:contains about a folder,
+  whose members the server lists; nothing was written` and `invalid argument `template`: the
+  template's path "{path}" cannot be served as application/ld+json: {the serializer's words}`
+  (`a_start_checks_a_body_as_the_door_does`; the second's prefix is pinned);
+- `invalid argument `template`: the template's path "{path}" still holds the owner's placeholder
+  <urn:solid:template:owner> where it is not replaced; nothing was written`
+  (`a_placeholder_left_in_a_body_is_refused`);
 - when a template is read: `too long: a template may take at most 262144 bytes, and this one
   takes {size}`, `the template is not JSON: {serde_json's words}`, `the template is in format
   {format}, and this server reads format 1`, `the template has no `format``, `the template has
   no `documents` list`, `document {n} of the template is not a `path` and a `turtle` string`,
   `the template holds the path "{path}" more than once` and `the template holds {n} documents,
-  and at most 64 are read`, each after `invalid argument `template`: `;
+  and at most 64 are read`, each after `invalid argument `template`: `; the last two also when a
+  template built in Rust is started (`a_template_built_in_rust_is_bounded_too`);
 - a template that does not fit the pod's size limit is refused with the existing `over budget:`
   sentence above (`a_failure_part_way_leaves_no_pod`).
 

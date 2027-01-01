@@ -492,6 +492,12 @@ impl PodStore {
 
     /// [`used`](Self::used), with `lock` held, so that no write moves the store under the count.
     fn used_locked(&self, _lock: &std::sync::MutexGuard<'_, ()>) -> Result<u64> {
+        #[cfg(test)]
+        if start_tests::COUNT_FAILS.with(std::cell::Cell::get) {
+            return Err(Error::Unavailable(
+                "the count failed, as the test asked".to_string(),
+            ));
+        }
         if let Some(used) = self.used.get() {
             return Ok(used.load(std::sync::atomic::Ordering::SeqCst));
         }
@@ -1071,6 +1077,7 @@ impl Documents {
         template: &crate::template::Template,
     ) -> Result<crate::storage::Record> {
         self.served_pod(pod)?;
+        template.check()?;
         crate::storage::check_owner(owner)?;
         let owner_node = NamedNode::new(owner).map_err(|_| Error::InvalidArgument {
             name: "owner".to_string(),
@@ -1111,16 +1118,43 @@ impl Documents {
                     &format!("does not hold Turtle this server reads: {e}"),
                 )
             })?;
+            let triples = crate::template::with_owner(triples, &owner_node);
+            if triples.iter().any(crate::template::holds_placeholder) {
+                return Err(bad_path(
+                    &entry.path,
+                    &format!(
+                        "still holds the owner's placeholder <{}> where it is not replaced",
+                        crate::template::OWNER
+                    ),
+                ));
+            }
+            let folder = containment_name(&name)
+                .is_some()
+                .then_some(address.as_str());
+            match check_body(&triples, folder) {
+                Ok(()) => {}
+                Err(BodyFault::Contains) => {
+                    return Err(bad_path(
+                        &entry.path,
+                        "says ldp:contains about a folder, whose members the server lists",
+                    ))
+                }
+                Err(BodyFault::NotJsonLd(e)) => {
+                    return Err(bad_path(
+                        &entry.path,
+                        &format!("cannot be served as {JSON_LD}: {e}"),
+                    ))
+                }
+            }
             match name.strip_prefix(&format!("{ACL_PREFIX}{pod}:path:")) {
-                Some(subject) => lists.push((entry.path.clone(), subject.to_string())),
+                Some(subject) => {
+                    lists.push((entry.path.clone(), subject.to_string(), graphs.len()))
+                }
                 None => {
                     paths.insert(entry.path.clone());
                 }
             }
-            graphs.push((
-                NamedNode::new_unchecked(name),
-                crate::template::with_owner(triples, &owner_node),
-            ));
+            graphs.push((NamedNode::new_unchecked(name), triples));
         }
         let mut folders = std::collections::BTreeSet::new();
         for path in &paths {
@@ -1140,7 +1174,7 @@ impl Documents {
                 }
             }
         }
-        for (path, subject) in &lists {
+        for (path, subject, _) in &lists {
             if !paths.contains(subject) && !folders.contains(subject) {
                 return Err(bad_path(
                     path,
@@ -1148,6 +1182,7 @@ impl Documents {
                 ));
             }
         }
+        self.check_template_lists(pod, owner, &root, &lists, &graphs)?;
         let folder_names: Vec<NamedNode> = folders
             .iter()
             .filter(|path| !paths.contains(*path))
@@ -1165,6 +1200,9 @@ impl Documents {
         if holds_more_than_root(pod_store.handle().as_ref(), &root).map_err(storage)? {
             return Err(started());
         }
+        // Everything that can fail before the update is worked out before the record is
+        // written, so that only the update's own failure has a record to put back.
+        let (limit, used) = (pod_store.limit(), pod_store.used_locked(&guard)?);
         // The record first, so that the documents never stand without their owner; put back as
         // it was when the update fails.
         let before = pod_store.record();
@@ -1176,7 +1214,6 @@ impl Documents {
         record.machine.clone_from(&self.inner.machine);
         let directory = self.inner.root.join(pod_directory(pod)?);
         crate::storage::write(&directory, &record)?;
-        let (limit, used) = (pod_store.limit(), pod_store.used_locked(&guard)?);
         let names: Vec<NamedNode> = graphs
             .iter()
             .map(|(name, _)| name.clone())
@@ -1238,6 +1275,86 @@ impl Documents {
         }
         self.cut(&threads);
         Ok(record)
+    }
+
+    /// Run a template's access lists through the composition a pod's grant is made by, for
+    /// `owner` and without the Control the storage record gives, so that a start never leaves
+    /// a pod whose lists the server refuses, or whose owner cannot use it. `lists` holds each
+    /// list's template path, the path it governs and its index in `graphs`; a group document
+    /// is read from the template itself, and any other is in another pod.
+    fn check_template_lists(
+        &self,
+        pod: &str,
+        owner: &str,
+        root: &str,
+        lists: &[(String, String, usize)],
+        graphs: &[(NamedNode, Vec<Triple>)],
+    ) -> Result<()> {
+        use crate::acl::{Agent, Body, Composition, Group, List};
+        let group = |at: &str| -> Group {
+            let address = at.split('#').next().unwrap_or(at);
+            self.inner
+                .map
+                .name(address)
+                .filter(|name| name.starts_with(root))
+                .and_then(|name| graphs.iter().find(|(graph, _)| graph.as_str() == name))
+                .map_or(Group::Elsewhere, |(name, triples)| Group::Stored {
+                    name: name.as_str().to_string(),
+                    triples: triples.clone(),
+                })
+        };
+        let mut composition = Composition::new(pod, Agent::WebId(owner), &group);
+        let mut root_list = None;
+        let mut subjects = Vec::with_capacity(lists.len());
+        for (path, subject, index) in lists {
+            let subject_name = format!("{root}{subject}");
+            let subject_iri = self.inner.map.url(&subject_name).unwrap_or_default();
+            let added = composition.add(&List {
+                subject: &subject_name,
+                subject_iri: &subject_iri,
+                body: Body::Stored(&graphs[*index].1),
+            });
+            if !added {
+                let refusal = composition
+                    .finish(false, std::iter::empty())
+                    .refused
+                    .map(|refusal| refusal.to_string())
+                    .unwrap_or_default();
+                return Err(Error::InvalidArgument {
+                    name: "template".to_string(),
+                    detail: format!(
+                        "the template's path {path:?} is an access list this server refuses: \
+                         {refusal}; nothing was written"
+                    ),
+                });
+            }
+            if subject.is_empty() {
+                root_list = Some(path);
+            }
+            subjects.push(subject_name);
+        }
+        let Some(root_list) = root_list else {
+            return Err(Error::InvalidArgument {
+                name: "template".to_string(),
+                detail: "the template holds no access list for the pod's root, \".acl\"; \
+                         nothing was written"
+                    .to_string(),
+            });
+        };
+        let grant = composition.finish(false, subjects.iter().map(String::as_str));
+        if !grant
+            .scopes
+            .contains(&Region::Own(root.to_string()).scope(Mode::Control))
+        {
+            return Err(Error::InvalidArgument {
+                name: "template".to_string(),
+                detail: format!(
+                    "the template's path {root_list:?} does not give the owner Control of the \
+                     pod's root; nothing was written"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// The canonical `https` address of `target`, which also checks that the map holds its pod
@@ -1978,6 +2095,35 @@ fn file_media_type(content_type: &str) -> Result<String> {
         return Err(refused());
     }
     Ok(content_type.trim().to_string())
+}
+
+/// Why an RDF body cannot be stored, whoever writes it.
+enum BodyFault {
+    /// A folder's body says `ldp:contains` about the folder.
+    Contains,
+    /// The body's JSON-LD face cannot be built.
+    NotJsonLd(Error),
+}
+
+/// The checks made on an RDF body before it is stored, by the door and by a pod's start alike.
+/// `folder` is the folder's own address when the body is a folder's.
+fn check_body(triples: &[Triple], folder: Option<&str>) -> std::result::Result<(), BodyFault> {
+    // Solid Protocol 0.11.0, section 5.3: "Servers MUST NOT allow HTTP PUT or PATCH on a
+    // container to update its containment triples; if the server receives such a request,
+    // it MUST respond with a 409 status code."
+    if let Some(base) = folder {
+        if triples.iter().any(|triple| {
+            triple.predicate.as_str() == LDP_CONTAINS
+                && matches!(&triple.subject, NamedOrBlankNode::NamedNode(s) if s.as_str() == base)
+        }) {
+            return Err(BodyFault::Contains);
+        }
+    }
+    // A stored document has both faces: build the JSON-LD one before the write, and refuse
+    // a body it cannot be built from (an `rdf:JSON` literal that is not JSON, say). The
+    // Turtle face is built from any triples.
+    serialize(triples.to_vec(), JSON_LD).map_err(BodyFault::NotJsonLd)?;
+    Ok(())
 }
 
 /// Parse a body of `content_type` into the triples of a document at `base`. The size is
@@ -3012,26 +3158,22 @@ impl DocumentEndpoint {
             path: target.path.clone(),
         });
         let triples = parse(body, content_type, base)?;
-        // Solid Protocol 0.11.0, section 5.3: "Servers MUST NOT allow HTTP PUT or PATCH on a
-        // container to update its containment triples; if the server receives such a request,
-        // it MUST respond with a 409 status code."
-        if folder.is_some() && triples.iter().any(|triple| {
-            triple.predicate.as_str() == LDP_CONTAINS
-                && matches!(&triple.subject, NamedOrBlankNode::NamedNode(s) if s.as_str() == base)
-        }) {
-            return Err(Error::Conflict(format!(
-                "{} is a folder, and the server lists its members: a body may not say \
-                 ldp:contains about it; nothing was written",
-                target.name
-            )));
+        match check_body(&triples, folder.is_some().then_some(base)) {
+            Ok(()) => {}
+            Err(BodyFault::Contains) => {
+                return Err(Error::Conflict(format!(
+                    "{} is a folder, and the server lists its members: a body may not say \
+                     ldp:contains about it; nothing was written",
+                    target.name
+                )))
+            }
+            Err(BodyFault::NotJsonLd(e)) => {
+                return Err(Error::InvalidArgument {
+                    name: ARG_CONTENT.to_string(),
+                    detail: format!("unsupported: this body cannot be served as {JSON_LD}: {e}"),
+                })
+            }
         }
-        // A stored document has both faces: build the JSON-LD one before the write, and refuse
-        // a body it cannot be built from (an `rdf:JSON` literal that is not JSON, say). The
-        // Turtle face is built from any triples.
-        serialize(triples.clone(), JSON_LD).map_err(|e| Error::InvalidArgument {
-            name: ARG_CONTENT.to_string(),
-            detail: format!("unsupported: this body cannot be served as {JSON_LD}: {e}"),
-        })?;
         let pod = self.0.pod(&target.pod)?;
         let graph = target.graph.clone();
         let created = self.write(&pod, inv, target, conditions, folder, None, move |txn| {
@@ -4238,5 +4380,46 @@ mod tests {
                 "{path}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    thread_local! {
+        /// Makes [`PodStore::used_locked`] fail on this thread, as a store that does not read.
+        pub(super) static COUNT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn open(path: &std::path::Path) -> Documents {
+        Documents::on_machine(
+            crate::NameMap::by_host(&[("alice", "a.example", &[][..])]).unwrap(),
+            path,
+            Limits::default(),
+            "m.example",
+        )
+        .unwrap()
+    }
+
+    /// A start that fails before its update, here on the pod's byte count, leaves the storage
+    /// record as it was, on disk and in memory: the limit and the count are worked out before
+    /// the record is written.
+    #[test]
+    fn a_start_that_cannot_count_leaves_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let documents = open(dir.path());
+        documents.record("alice").unwrap();
+        COUNT_FAILS.with(|fails| fails.set(true));
+        let refused = documents.start_pod(
+            "alice",
+            "https://alice.example/#me",
+            &crate::template::Template::standard(),
+        );
+        COUNT_FAILS.with(|fails| fails.set(false));
+        assert!(refused.is_err());
+        assert_eq!(documents.record("alice").unwrap().owner, None);
+        drop(documents);
+        assert_eq!(open(dir.path()).record("alice").unwrap().owner, None);
     }
 }

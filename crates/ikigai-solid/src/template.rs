@@ -16,9 +16,18 @@
 //!
 //! Each `path` is relative to the pod's root; one ending in `.acl` is the access list of the
 //! document without it, `.acl` alone the root's. Each body is Turtle, parsed with the
-//! document's own address as its base, so `<card>` and `</settings/prefs.ttl>` name the pod's
-//! own documents. The owner's WebID is written [`OWNER`] (`<urn:solid:template:owner>`): it is
-//! replaced, term by term after the parse and never in the text, by the owner's WebID.
+//! document's own address as its base, so `<card>` and, from `profile/card`,
+//! `<../settings/prefs.ttl>` name the pod's own documents. A link is always relative to the
+//! document that holds it, never to the host's root: where pods share a host, a pod's root is
+//! `https://home.example/alice/`, and `</settings/prefs.ttl>` would leave the pod. The owner's
+//! WebID is written [`OWNER`] (`<urn:solid:template:owner>`): it is replaced, term by term after
+//! the parse and never in the text, by the owner's WebID, where it is a subject or an object.
+//! A body that still holds it after that, in any position or spelling, is refused.
+//!
+//! Before the pod's store is opened, a start also runs every access list of the template
+//! through the composition a pod's grant is made by, for the owner and without the Control the
+//! storage record gives: a template whose lists the server refuses, that has no list for the
+//! root, or whose root list does not give the owner Control, is refused.
 
 use ikigai_core::{Error, Result};
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
@@ -90,12 +99,7 @@ impl Template {
             .get("documents")
             .and_then(Value::as_array)
             .ok_or_else(|| invalid("the template has no `documents` list".to_string()))?;
-        if entries.len() > MAX_TEMPLATE_DOCUMENTS {
-            return Err(invalid(format!(
-                "the template holds {} documents, and at most {MAX_TEMPLATE_DOCUMENTS} are read",
-                entries.len()
-            )));
-        }
+        too_many(entries.len())?;
         let mut documents: Vec<Entry> = Vec::with_capacity(entries.len());
         for (i, entry) in entries.iter().enumerate() {
             let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
@@ -105,15 +109,63 @@ impl Template {
                     i + 1
                 )));
             };
-            if documents.iter().any(|d| d.path == path) {
-                return Err(invalid(format!(
-                    "the template holds the path {path:?} more than once"
-                )));
-            }
             documents.push(Entry { path, turtle });
         }
-        Ok(Self { documents })
+        let template = Self { documents };
+        template.check()?;
+        Ok(template)
     }
+
+    /// The bounds [`from_json`](Self::from_json) keeps, for a template built in Rust too: at
+    /// most [`MAX_TEMPLATE_DOCUMENTS`] documents, and no path twice.
+    pub(crate) fn check(&self) -> Result<()> {
+        too_many(self.documents.len())?;
+        let mut seen = std::collections::HashSet::new();
+        for entry in &self.documents {
+            if !seen.insert(entry.path.as_str()) {
+                return Err(invalid(format!(
+                    "the template holds the path {:?} more than once",
+                    entry.path
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn too_many(documents: usize) -> Result<()> {
+    if documents > MAX_TEMPLATE_DOCUMENTS {
+        return Err(invalid(format!(
+            "the template holds {documents} documents, and at most {MAX_TEMPLATE_DOCUMENTS} are \
+             read"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `iri` is the owner's placeholder, or another IRI of it: the `urn:` scheme and the
+/// `solid` namespace are any case (RFC 8141, section 3.1), and a fragment or a longer name of it
+/// is still the placeholder, left where it was not replaced.
+fn is_placeholder(iri: &str) -> bool {
+    iri.get(..OWNER.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(OWNER))
+}
+
+fn term_holds_placeholder(term: &Term) -> bool {
+    match term {
+        Term::NamedNode(node) => is_placeholder(node.as_str()),
+        Term::Literal(literal) => is_placeholder(literal.datatype().as_str()),
+        Term::Triple(triple) => holds_placeholder(triple),
+        Term::BlankNode(_) => false,
+    }
+}
+
+/// Whether `triple` still holds the owner's placeholder anywhere: as its subject, its
+/// predicate, its object, a literal's datatype, or inside a triple term.
+pub(crate) fn holds_placeholder(triple: &Triple) -> bool {
+    matches!(&triple.subject, NamedOrBlankNode::NamedNode(node) if is_placeholder(node.as_str()))
+        || is_placeholder(triple.predicate.as_str())
+        || term_holds_placeholder(&triple.object)
 }
 
 /// Replace [`OWNER`] by `owner` wherever it is a subject or an object.
@@ -151,7 +203,7 @@ pub const STANDARD: &str = r##"{
     { "path": ".acl",
       "turtle": "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n<#owner> a acl:Authorization;\n  acl:agent <urn:solid:template:owner>;\n  acl:accessTo <./>;\n  acl:default <./>;\n  acl:mode acl:Read, acl:Write, acl:Control.\n" },
     { "path": "profile/card",
-      "turtle": "@prefix foaf: <http://xmlns.com/foaf/0.1/>.\n@prefix pim: <http://www.w3.org/ns/pim/space#>.\n@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n<> a foaf:PersonalProfileDocument;\n  foaf:maker <urn:solid:template:owner>;\n  foaf:primaryTopic <urn:solid:template:owner>.\n<urn:solid:template:owner> a foaf:Person;\n  pim:storage </>;\n  pim:preferencesFile </settings/prefs.ttl>;\n  solid:publicTypeIndex </settings/publicTypeIndex.ttl>.\n" },
+      "turtle": "@prefix foaf: <http://xmlns.com/foaf/0.1/>.\n@prefix pim: <http://www.w3.org/ns/pim/space#>.\n@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n<> a foaf:PersonalProfileDocument;\n  foaf:maker <urn:solid:template:owner>;\n  foaf:primaryTopic <urn:solid:template:owner>.\n<urn:solid:template:owner> a foaf:Person;\n  pim:storage <../>;\n  pim:preferencesFile <../settings/prefs.ttl>;\n  solid:publicTypeIndex <../settings/publicTypeIndex.ttl>.\n" },
     { "path": "profile/card.acl",
       "turtle": "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n@prefix foaf: <http://xmlns.com/foaf/0.1/>.\n<#owner> a acl:Authorization;\n  acl:agent <urn:solid:template:owner>;\n  acl:accessTo <card>;\n  acl:mode acl:Read, acl:Write, acl:Control.\n<#public> a acl:Authorization;\n  acl:agentClass foaf:Agent;\n  acl:accessTo <card>;\n  acl:mode acl:Read.\n" },
     { "path": "settings/prefs.ttl",
