@@ -957,41 +957,44 @@ async fn the_grant_composition_is_read_from_the_store_and_forgotten_on_a_write()
     );
     let (documents, kernel, _cuts) = wired(dir.path(), Limits::default());
     let notes_read = Region::Inherited(doc("alice", "notes/")).scope(Mode::Read);
-    let bob = documents
-        .grant("alice", Agent::WebId(BOB_ID), false)
-        .unwrap();
+    let bob = documents.grant("alice", Agent::WebId(BOB_ID)).unwrap();
     assert!(bob.refused.is_none(), "{:?}", bob.refused);
     assert!(bob.scopes.contains(&notes_read));
     assert!(bob.depends_on.contains(&doc("alice", "groups/friends")));
     assert!(bob.depends_on.contains(&acl_thread("alice")));
     assert!(documents
-        .grant("alice", Agent::WebId(CAROL_ID), false)
+        .grant("alice", Agent::WebId(CAROL_ID))
         .unwrap()
         .scopes
         .is_empty());
     assert!(documents
-        .grant("alice", Agent::Public, false)
+        .grant("alice", Agent::Public)
         .unwrap()
         .scopes
         .is_empty());
     // A pod the map does not hold: refused in words that do not depend on what any pod holds.
     assert_eq!(
         documents
-            .grant("nobody", Agent::WebId(BOB_ID), false)
+            .grant("nobody", Agent::WebId(BOB_ID))
             .unwrap_err()
             .to_string(),
         "not found: urn:solid:document:pod:nobody:path: names no pod this server serves"
     );
-    // Bob as the owner of his own pod gets nothing in alice's from it.
+    // Bob as the owner of his own pod, by its storage record, gets nothing in alice's from it.
+    documents.set_owner("bob", BOB_ID).unwrap();
     assert!(documents
-        .grant("bob", Agent::WebId(BOB_ID), true)
+        .grant("bob", Agent::WebId(BOB_ID))
         .unwrap()
         .scopes
         .iter()
         .all(|s| !s.contains("pod:alice")));
-    // The owner holds Control on every region, and no Read from the lists.
+    // The owner the storage record names holds Control on every region, and no Read from the
+    // lists.
+    documents
+        .set_owner("alice", "https://alice.example/#me")
+        .unwrap();
     let alice_grant = documents
-        .grant("alice", Agent::WebId("https://alice.example/#me"), true)
+        .grant("alice", Agent::WebId("https://alice.example/#me"))
         .unwrap();
     assert!(alice_grant
         .scopes
@@ -1006,12 +1009,12 @@ async fn the_grant_composition_is_read_from_the_store_and_forgotten_on_a_write()
     .await
     .unwrap();
     assert!(!documents
-        .grant("alice", Agent::WebId(BOB_ID), false)
+        .grant("alice", Agent::WebId(BOB_ID))
         .unwrap()
         .scopes
         .contains(&notes_read));
     assert!(documents
-        .grant("alice", Agent::WebId(CAROL_ID), false)
+        .grant("alice", Agent::WebId(CAROL_ID))
         .unwrap()
         .scopes
         .contains(&notes_read));
@@ -1045,15 +1048,16 @@ async fn a_stored_condition_fails_the_pod_closed() {
         )],
     );
     let (documents, _kernel, _cuts) = wired(dir.path(), Limits::default());
-    let bob = documents
-        .grant("alice", Agent::WebId(BOB_ID), false)
-        .unwrap();
+    let bob = documents.grant("alice", Agent::WebId(BOB_ID)).unwrap();
     assert!(bob.scopes.is_empty());
     let refused = bob.refused.unwrap().to_string();
     assert!(refused.contains("acl:condition"), "{refused}");
     assert!(!refused.contains(BOB_ID), "{refused}");
+    documents
+        .set_owner("alice", "https://alice.example/#me")
+        .unwrap();
     let owner = documents
-        .grant("alice", Agent::WebId("https://alice.example/#me"), true)
+        .grant("alice", Agent::WebId("https://alice.example/#me"))
         .unwrap();
     assert!(owner
         .scopes
@@ -1179,8 +1183,11 @@ async fn the_owner_can_repair_a_pod_with_too_many_lists() {
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     fill(dir.path(), "alice", &paths, &paths);
     let (documents, _kernel, _cuts) = wired(dir.path(), Limits::default());
+    documents
+        .set_owner("alice", "https://alice.example/#me")
+        .unwrap();
     let owner = documents
-        .grant("alice", Agent::WebId("https://alice.example/#me"), true)
+        .grant("alice", Agent::WebId("https://alice.example/#me"))
         .unwrap();
     assert!(owner.refused.is_some());
     let without = paths
@@ -1265,7 +1272,7 @@ fn a_grant_worked_out_during_a_write_is_not_kept() {
     put_group(dir.path(), &[]);
     let (documents, kernel, _cuts) = wired(dir.path(), Limits::default());
     let held = || {
-        let grant = documents.grant("alice", Agent::WebId(BOB_ID), false);
+        let grant = documents.grant("alice", Agent::WebId(BOB_ID));
         grant.unwrap().scopes.len()
     };
     let write = |path: &str, body: &str| {

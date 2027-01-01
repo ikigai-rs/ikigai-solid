@@ -247,10 +247,44 @@ A refusal by a document's governing region uses the existing sentence, `{name} n
 access, which this request does not have`, the same words whether the document exists or not
 (pinned by `a_list_in_the_store_decides_the_governing_region`, `crates/ikigai-solid/tests/addition.rs`).
 
+**The storage record, the size limit and the storage description** (build item B8, ledger
+#5436). Each pinned exactly by the test named beside it in `crates/ikigai-solid/tests/storage.rs`:
+
+- `unavailable: the pod {pod} is stored in format {format}, and this server reads format 1 at
+  most; it is not served until the server is upgraded`
+  (`a_newer_format_is_refused_before_the_store_is_opened`);
+- `unavailable: the pod's storage record could not be read or written; tell the operator`
+  (`storage::RECORD_FAILED`, `a_record_that_does_not_read_is_not_served`); the detail goes to
+  the host's log;
+- for the operator: `invalid argument `owner`: too long: an owner's WebID may take at most 512
+  bytes, and this one takes {size}, so it could never be granted Control; nothing was
+  recorded` and `invalid argument `owner`: malformed: an owner's WebID is an absolute IRI, and
+  this one is not; nothing was recorded` (`an_owner_over_512_bytes_is_refused_when_it_is_recorded`);
+  neither repeats the WebID;
+- for the operator: `not found: urn:solid:storage:pod:{pod} names no pod this server serves`
+  (`the_owner_comes_from_the_record`);
+- for the operator, at start: `invalid argument `machine`: the machine name "{name}" is not a
+  valid DNS name` (`a_machine_name_must_be_a_dns_name`);
+- `over budget: the write is too large for the pod {pod}, which may hold {limit} bytes and holds
+  {used}; this write needs at least {size} more; nothing was written`
+  (`the_size_limit_is_counted_before_the_write_and_a_delete_gives_it_back`,
+  `the_folders_a_write_makes_count_against_the_limit`);
+- `unsupported: {name} is a pod's storage description, which the server works out from the
+  pod's record; it cannot be written` (`the_description_and_its_links`);
+- a description refused uses the existing `{name} needs read access, which this request does not
+  have`, the same words for a pod that is not served
+  (`another_pods_owner_is_refused_the_description_without_learning_what_exists`);
+- the description is a Turtle or JSON-LD face, data for apps; for a caller with Control on the root, it carries why
+  the pod's access lists give nobody anything as a literal, in the access lists' own sentences
+  above (`a_refused_access_list_is_described_to_the_owner_only`);
+- for the operator, not pinned: `too long: a pod's storage record may take at most 65536 bytes,
+  and this one takes {size}; nothing was recorded`, reached only by a map that gives one pod
+  host names of more than 64 KiB.
+
 Still to come, each listed here with its form and its test when it arrives:
 
-- the sentences that refuse (an access rule it will not store, a sign-in it does not accept, a
-  pod that is full, a pod stored in a newer format), which arrive as HTTP error bodies;
+- the sentences that refuse (an access rule it will not store, a sign-in it does not accept),
+  which arrive as HTTP error bodies;
 - the text faces of its names (a pod's record, a folder's contents, what an agent may do);
 - the operator's status page, when the server has one;
 - each endpoint's own description, which a client shows as help.
@@ -278,7 +312,7 @@ and not yet served. None has been reviewed with a screen reader.
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
-| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; additions': `addition_sentences_are_plain_words`, `crates/ikigai-solid/tests/addition.rs`; access lists': `the_refusal_sentences`, `crates/ikigai-solid/tests/acl.rs`; run by `cargo test` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; additions': `addition_sentences_are_plain_words`, `crates/ikigai-solid/tests/addition.rs`; access lists': `the_refusal_sentences`, `crates/ikigai-solid/tests/acl.rs`; the storage record's, the size limit's and the description's: the tests named beside each, `crates/ikigai-solid/tests/storage.rs`; run by `cargo test` |
 | Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
 | Text faces read by a screen reader | Blocked | the document mount serves Turtle and JSON-LD faces, which are data for apps rather than text for people; no human-readable face exists yet, and no screen-reader session has been run |
 
@@ -329,6 +363,8 @@ output people read.
 - 2026-12-31: an addition to a folder's answer and refusals (build item B3, part 2, ledger #5520);
   the `append` refusal is now reached and pinned.
 - 2026-12-31: why a pod's access lists give nobody anything (ledger #5432, part 1).
+- 2026-12-31: the storage record's, the size limit's and the storage description's sentences
+  (build item B8, ledger #5436).
 
 ## References
 

@@ -61,6 +61,17 @@
 //! does not end in `.acl`. A `type` of `ldp:Container` or `ldp:BasicContainer` makes a folder.
 //! It answers `created {name}` ([`created_name`]); never replaces a document.
 //!
+//! **The size limit** (build item B8). Every write and delete is counted in its own store update,
+//! before it is committed, with the pod's lock held: the bytes of every quad it changes, a stored
+//! file's own bytes, and every folder it makes or touches. A write that would take the pod past
+//! the limit its storage record holds ([`crate::storage`]) is refused and writes nothing; a
+//! delete gives its room back. The count is worked out from the whole store when it is first
+//! needed after the store opens, usually by the pod's first write, and never by a read of a
+//! document.
+//!
+//! **A refusal writes nothing**, and every endpoint says so ([`Invocation::nothing_written`]),
+//! so a refused write or delete ends nothing a kernel cached.
+//!
 //! **Deleting a document deletes its access list**, `urn:solid:acl:pod:{pod}:path:{path}`
 //! ([`acl_name`]): its named graph and its records in the default graph, in the same store
 //! update, and cuts `urn:solid:acl:pod:{pod}` ([`acl_thread`]).
@@ -86,6 +97,28 @@ use oxrdfio::{RdfFormat, RdfParser};
 
 use crate::file::{self, Opened, Staged, MAX_FILE_BYTES, STORED_FILE_HEADERS};
 use crate::NameMap;
+
+/// Every storage description's name starts with this: `urn:solid:storage-description:pod:{pod}`.
+pub const DESCRIPTION_PREFIX: &str = "urn:solid:storage-description:pod:";
+
+/// The storage description's name for `pod`.
+pub fn description_name(pod: &str) -> String {
+    format!("{DESCRIPTION_PREFIX}{pod}")
+}
+
+/// The `Link` relation to a resource's storage description.
+pub const REL_STORAGE_DESCRIPTION: &str = "http://www.w3.org/ns/solid/terms#storageDescription";
+/// The `Link` relation from a pod's root to its owner, and the description's property for it.
+pub const SOLID_OWNER: &str = "http://www.w3.org/ns/solid/terms#owner";
+/// The type of a pod's root.
+pub const PIM_STORAGE: &str = "http://www.w3.org/ns/pim/space#Storage";
+/// The description's property for the pod's size limit, in bytes.
+pub const SIZE_LIMIT: &str = "urn:solid:term:size-limit-bytes";
+/// The description's property for the bytes the pod holds.
+pub const SIZE_USED: &str = "urn:solid:term:size-used-bytes";
+/// The description's property for why the pod's access lists give nobody anything, shown
+/// to the owner only.
+pub const ACCESS_LISTS_REFUSED: &str = "urn:solid:term:access-lists-refused";
 
 /// Every document's name starts with this.
 pub const DOCUMENT_PREFIX: &str = "urn:solid:document:pod:";
@@ -309,6 +342,10 @@ pub struct Limits {
     /// A store unused this long is closed by the next request, or by
     /// [`Documents::close_idle`].
     pub idle: Duration,
+    /// The size limit a pod's storage record gets when it is first written
+    /// ([`crate::storage::DEFAULT_POD_BYTES`] by default). The operator changes one pod's with
+    /// [`Documents::set_limit`].
+    pub pod_bytes: u64,
 }
 
 impl Default for Limits {
@@ -316,6 +353,7 @@ impl Default for Limits {
         Self {
             max_open: 64,
             idle: Duration::from_secs(10 * 60),
+            pod_bytes: crate::storage::DEFAULT_POD_BYTES,
         }
     }
 }
@@ -377,6 +415,14 @@ struct PodStore {
     /// The grant compositions worked out from this store ([`Documents::grant`]). They go with
     /// it when it is closed, since anything may change its files then.
     grants: Mutex<Grants>,
+    /// The pod's storage record, as its file holds it. Changed only with `lock` held.
+    record: Mutex<crate::storage::Record>,
+    /// The bytes the pod holds, by [`quad_bytes`]: worked out from the whole store, with `lock`
+    /// held, when it is first needed, and moved by each write's own count, with `lock` held,
+    /// once its update is committed. Never worked out while the store is opened: that holds the
+    /// lock every pod's opening waits for. Never written down, so a crash can leave nothing
+    /// wrong in it: it is counted again from what the store holds.
+    used: std::sync::OnceLock<std::sync::atomic::AtomicU64>,
 }
 
 /// The most scopes the kept grant compositions of one pod may hold in all, each grant counting
@@ -425,6 +471,59 @@ impl PodStore {
         }
     }
 
+    fn record(&self) -> crate::storage::Record {
+        self.record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// The bytes the pod holds. Takes `lock` when they have not been counted since the store
+    /// opened, so it is never called with `lock` held ([`used_locked`](Self::used_locked) is).
+    fn used(&self) -> Result<u64> {
+        if let Some(used) = self.used.get() {
+            return Ok(used.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        let guard = self.lock();
+        let used = self.used_locked(&guard);
+        drop(guard);
+        used
+    }
+
+    /// [`used`](Self::used), with `lock` held, so that no write moves the store under the count.
+    fn used_locked(&self, _lock: &std::sync::MutexGuard<'_, ()>) -> Result<u64> {
+        if let Some(used) = self.used.get() {
+            return Ok(used.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        let used = usage(self.handle()).map_err(storage)?;
+        self.used
+            .get_or_init(|| std::sync::atomic::AtomicU64::new(used));
+        Ok(used)
+    }
+
+    /// Move the count by a committed write's `change`, if the pod has been counted; if not,
+    /// the first count finds the write in the store. Called with `lock` held.
+    fn count(&self, change: i64) {
+        let Some(count) = self.used.get() else {
+            return;
+        };
+        let used = count.load(std::sync::atomic::Ordering::SeqCst);
+        let moved = if change < 0 {
+            used.saturating_sub(change.unsigned_abs())
+        } else {
+            used.saturating_add(change.unsigned_abs())
+        };
+        count.store(moved, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The most bytes the pod may hold, from its storage record.
+    fn limit(&self) -> u64 {
+        self.record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .limit
+    }
+
     fn handle(&self) -> &Arc<Store> {
         self.writer.store()
     }
@@ -471,6 +570,8 @@ struct Inner {
     map: NameMap,
     root: PathBuf,
     limits: Limits,
+    /// The machine named in every storage record this mount writes.
+    machine: String,
     open: Mutex<HashMap<String, Slot>>,
     cuts: std::sync::RwLock<Vec<Cut>>,
 }
@@ -493,6 +594,21 @@ impl Documents {
     /// Refused when `root` is not an existing directory: a missing disk must not look like
     /// empty pods.
     pub fn with_limits(map: NameMap, root: impl Into<PathBuf>, limits: Limits) -> Result<Self> {
+        Self::on_machine(map, root, limits, "localhost")
+    }
+
+    /// [`with_limits`](Self::with_limits) on the machine named `machine`, a DNS name, which
+    /// every storage record this mount writes names as the one that holds the pod.
+    pub fn on_machine(
+        map: NameMap,
+        root: impl Into<PathBuf>,
+        limits: Limits,
+        machine: &str,
+    ) -> Result<Self> {
+        let machine = crate::dns_name(machine).ok_or_else(|| Error::InvalidArgument {
+            name: "machine".to_string(),
+            detail: format!("the machine name {machine:?} is not a valid DNS name"),
+        })?;
         let root = root.into();
         if !root.is_dir() {
             return Err(Error::InvalidArgument {
@@ -512,19 +628,21 @@ impl Documents {
                 map,
                 root,
                 limits,
+                machine,
                 open: Mutex::new(HashMap::new()),
                 cuts: std::sync::RwLock::new(Vec::new()),
             }),
         })
     }
 
-    /// The space a host mounts: every name under [`DOCUMENT_PREFIX`], [`CONTAINMENT_PREFIX`]
-    /// and [`ADDITION_PREFIX`].
+    /// The space a host mounts: every name under [`DOCUMENT_PREFIX`], [`CONTAINMENT_PREFIX`],
+    /// [`ADDITION_PREFIX`] and [`DESCRIPTION_PREFIX`].
     pub fn space(&self) -> EndpointSpace {
         EndpointSpace::new()
             .bind(DocumentGrammar, DocumentEndpoint(self.clone()))
             .bind(ContainmentGrammar, ContainmentEndpoint(self.clone()))
             .bind(AdditionGrammar, AdditionEndpoint(self.clone()))
+            .bind(DescriptionGrammar, DescriptionEndpoint(self.clone()))
     }
 
     /// Give the mount the host's way to cut a golden thread, usually
@@ -601,30 +719,31 @@ impl Documents {
 
     /// The grant composition `urn:solid:grant:pod:{pod}:agent:{webid key}` (or `…:agent:public`):
     /// every access list of `pod`, read from its store, translated for `agent`, with the owner's
-    /// Control when `owner` ([`crate::acl::compose`]). Not served as a resource yet: the door
+    /// Control when `agent` is the WebID the pod's storage record names as its owner
+    /// ([`crate::acl::compose`]); a pod with no record yet has no owner. Not served as a
+    /// resource yet: the door
     /// calls this, and only for the agent it verified, since it states what that person may
     /// reach. Kept until any write or delete in the pod, and no longer than the pod's store is
     /// open: it depends on `urn:solid:acl:pod:{pod}` and on each group document it read, and a
     /// write may change either.
-    pub fn grant(
-        &self,
-        pod: &str,
-        agent: crate::acl::Agent<'_>,
-        owner: bool,
-    ) -> Result<crate::acl::Grant> {
+    pub fn grant(&self, pod: &str, agent: crate::acl::Agent<'_>) -> Result<crate::acl::Grant> {
         use crate::acl::{compose, grant_name, Body, Composition, Group, List};
         let root = format!("{DOCUMENT_PREFIX}{pod}:path:");
         let not_served = || Error::NotFound(format!("{root} names no pod this server serves"));
         self.inner.map.url(&root).ok_or_else(not_served)?;
         let Some(name) = grant_name(pod, &agent) else {
             // A WebID with no key is given nothing but what everyone is.
-            return self.grant(pod, crate::acl::Agent::Public, false);
+            return self.grant(pod, crate::acl::Agent::Public);
         };
-        let key = format!("{name}{}", if owner { ":owner" } else { "" });
         if !self.inner.root.join(pod_directory(pod)?).exists() {
-            return Ok(compose(pod, &[], agent, owner, &|_| Group::Elsewhere));
+            return Ok(compose(pod, &[], agent, false, &|_| Group::Elsewhere));
         }
         let pod_store = self.pod(pod)?;
+        let owner = match agent {
+            crate::acl::Agent::WebId(webid) => pod_store.record().owner.as_deref() == Some(webid),
+            crate::acl::Agent::Public => false,
+        };
+        let key = format!("{name}{}", if owner { ":owner" } else { "" });
         let writes = {
             let grants = pod_store.grants();
             if let Some(grant) = grants.kept.get(&key) {
@@ -738,6 +857,15 @@ impl Documents {
             Error::Unavailable(STORE_DID_NOT_OPEN.to_string())
         };
         let directory = self.inner.root.join(&directory);
+        if directory.exists() && !directory.is_dir() {
+            return Err(did_not_open(&format!(
+                "{} is not a directory",
+                directory.display()
+            )));
+        }
+        // The storage record first, before anything else of the pod is read or made: one in a
+        // newer format than this build knows is refused here.
+        let found = crate::storage::read(&directory, pod)?;
         // A store in the pod's directory itself is one written before stored files, when the
         // store was the whole directory. Opening a new one beside it would make the pod look
         // empty, so it is refused until the operator moves it into `store/`.
@@ -746,6 +874,24 @@ impl Documents {
                 "{} holds a store in the layout before stored files; move its files into \
                  store/ inside it (see the upgrade notes)",
                 directory.display()
+            )));
+        }
+        let record = match found {
+            Some(record) => record,
+            None => {
+                // A new pod, or one stored before this record existed: it gets one with what is
+                // known, in one step, and nothing else of it changes.
+                let record = self.first_record(pod)?;
+                crate::storage::write(&directory, &record)?;
+                tracing::info!(pod, "wrote a pod's first storage record");
+                record
+            }
+        };
+        if record.store != crate::storage::STORE_DIRECTORY {
+            return Err(did_not_open(&format!(
+                "the storage record names the store {:?}, and this server keeps a pod's store in {:?}",
+                record.store,
+                crate::storage::STORE_DIRECTORY
             )));
         }
         let content = file::prepare(&directory).map_err(|e| did_not_open(&e))?;
@@ -761,6 +907,8 @@ impl Documents {
         // A pod written before folders holds documents and no folders: add them now.
         add_missing_folders(&writer, pod).map_err(|e| did_not_open(&e))?;
         let store = Arc::new(PodStore {
+            record: Mutex::new(record),
+            used: std::sync::OnceLock::new(),
             _store: store,
             writer,
             content,
@@ -787,6 +935,125 @@ impl Documents {
         target.require(capability, Mode::Read, &region)?;
         let pod = self.pod(&target.pod)?;
         Ok(modified(pod.handle(), &target.graph)?.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)))
+    }
+
+    /// The storage record a pod gets when it has none: this format, no owner, the default size
+    /// limit, the map's host names, this machine and the store's directory.
+    fn first_record(&self, pod: &str) -> Result<crate::storage::Record> {
+        let (root, canonical, aliases) = self.inner.map.hosts(pod).ok_or_else(|| {
+            Error::NotFound(format!(
+                "{} names no pod this server serves",
+                crate::storage::record_name(pod)
+            ))
+        })?;
+        Ok(crate::storage::Record {
+            format: crate::storage::FORMAT,
+            pod: pod.to_string(),
+            owner: None,
+            limit: self.inner.limits.pod_bytes,
+            root,
+            canonical,
+            aliases,
+            machine: self.inner.machine.clone(),
+            store: crate::storage::STORE_DIRECTORY.to_string(),
+        })
+    }
+
+    /// The operator's view of `pod`'s storage record, `urn:solid:storage:pod:{pod}`, written
+    /// first if the pod has none. Never served through the Solid door: it is the operator's.
+    pub fn record(&self, pod: &str) -> Result<crate::storage::Record> {
+        self.served_pod(pod)?;
+        Ok(self.pod(pod)?.record())
+    }
+
+    /// The bytes `pod` holds now, as its size limit counts them (`urn:solid:quota:pod:{pod}`).
+    pub fn used(&self, pod: &str) -> Result<u64> {
+        self.served_pod(pod)?;
+        self.pod(pod)?.used()
+    }
+
+    /// Name `owner` as `pod`'s owner in its storage record, which gives that WebID Control on
+    /// every region of the pod. The operator's, never the Solid door's. Refused, with nothing
+    /// recorded, when the WebID is longer than [`crate::storage::MAX_OWNER_BYTES`] or is not an
+    /// absolute IRI ([`crate::storage::check_owner`]).
+    pub fn set_owner(&self, pod: &str, owner: &str) -> Result<crate::storage::Record> {
+        crate::storage::check_owner(owner)?;
+        self.change_record(pod, |record| record.owner = Some(owner.to_string()))
+    }
+
+    /// Set the most bytes `pod` may hold. A pod that already holds more keeps what it holds:
+    /// a write that would grow it is refused, and a delete or a smaller replace is not.
+    pub fn set_limit(&self, pod: &str, bytes: u64) -> Result<crate::storage::Record> {
+        self.change_record(pod, |record| record.limit = bytes)
+    }
+
+    /// The `Link` relations the door puts on an answer about `name` (a document, a folder, an
+    /// access list or a folder's list), as (relation, target) pairs, targets as names the door
+    /// turns into addresses: every one links its pod's storage description
+    /// ([`REL_STORAGE_DESCRIPTION`], to [`description_name`]); the pod's root also says it is a
+    /// `pim:Storage` (`type`) and, when the storage record names one, who owns it
+    /// ([`SOLID_OWNER`], the WebID itself). The door calls this only for an answer it is
+    /// already giving, since the owner is told to whoever may read the root.
+    pub fn links(&self, name: &str) -> Result<Vec<(&'static str, String)>> {
+        let not_served = || Error::NotFound(format!("{name} names no document this server serves"));
+        let rest = [DOCUMENT_PREFIX, ACL_PREFIX, CONTAINMENT_PREFIX]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix).map(|rest| (*prefix, rest)));
+        let Some((prefix, rest)) = rest else {
+            return Err(not_served());
+        };
+        let (pod, path) = rest.split_once(":path:").ok_or_else(not_served)?;
+        self.inner
+            .map
+            .url(&format!("{DOCUMENT_PREFIX}{pod}:path:{path}"))
+            .ok_or_else(not_served)?;
+        let mut links = vec![(REL_STORAGE_DESCRIPTION, description_name(pod))];
+        if prefix == DOCUMENT_PREFIX && path.is_empty() {
+            links.push(("type", PIM_STORAGE.to_string()));
+            if let Some(owner) = self.pod(pod)?.record().owner {
+                links.push((SOLID_OWNER, owner));
+            }
+        }
+        Ok(links)
+    }
+
+    fn served_pod(&self, pod: &str) -> Result<()> {
+        self.inner.map.hosts(pod).map(|_| ()).ok_or_else(|| {
+            Error::NotFound(format!(
+                "{} names no pod this server serves",
+                crate::storage::record_name(pod)
+            ))
+        })
+    }
+
+    /// Change `pod`'s record with the pod's lock held, refreshing its host names from the map
+    /// and its machine from this mount, and write it in one step. Every grant worked out from
+    /// the old one is forgotten.
+    fn change_record(
+        &self,
+        pod: &str,
+        change: impl FnOnce(&mut crate::storage::Record),
+    ) -> Result<crate::storage::Record> {
+        self.served_pod(pod)?;
+        let pod_store = self.pod(pod)?;
+        let guard = pod_store.lock();
+        let mut record = pod_store.record();
+        change(&mut record);
+        if let Some((root, canonical, aliases)) = self.inner.map.hosts(pod) {
+            (record.root, record.canonical, record.aliases) = (root, canonical, aliases);
+        }
+        record.machine.clone_from(&self.inner.machine);
+        let directory = self.inner.root.join(pod_directory(pod)?);
+        crate::storage::write(&directory, &record)?;
+        *pod_store
+            .record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = record.clone();
+        pod_store.forget_grants();
+        drop(guard);
+        // The owner is in every grant composition and in the storage description.
+        self.cut(&[acl_thread(pod), description_name(pod)]);
+        Ok(record)
     }
 
     /// The canonical `https` address of `target`, which also checks that the map holds its pod
@@ -1902,6 +2169,126 @@ fn term_bytes(subject: &NamedOrBlankNode, predicate: &NamedNode, object: &Term) 
     subject + predicate.as_str().len() + object
 }
 
+/// The bytes one stored quad counts for against the pod's size limit: its four terms as
+/// [`term_bytes`] counts them, and, for a stored file's length, the file's bytes too. That
+/// length is in the default graph, which only this mount writes; the same predicate in a
+/// document's own triples is only a triple.
+fn quad_bytes(quad: &Quad) -> u64 {
+    let graph = match &quad.graph_name {
+        GraphName::NamedNode(node) => node.as_str().len(),
+        GraphName::BlankNode(node) => node.as_str().len(),
+        GraphName::DefaultGraph => 0,
+    };
+    let file = match &quad.object {
+        Term::Literal(literal)
+            if quad.predicate.as_str() == BYTE_LENGTH && quad.graph_name.is_default_graph() =>
+        {
+            literal.value().parse::<u64>().unwrap_or(0)
+        }
+        _ => 0,
+    };
+    let terms = term_bytes(&quad.subject, &quad.predicate, &quad.object) + graph;
+    (terms as u64).saturating_add(file)
+}
+
+/// What the document, folder or access list `name` holds against the pod's size limit: every
+/// quad of its graph and [`record_bytes`].
+fn footprint(reads: &impl Reads, name: &NamedNode) -> std::result::Result<u64, StorageError> {
+    let mut total = record_bytes(reads, name)?;
+    for quad in reads.quads(None, None, Some(GraphNameRef::NamedNode(name.as_ref()))) {
+        total = total.saturating_add(quad_bytes(&quad?));
+    }
+    Ok(total)
+}
+
+/// What the records of `name` in the default graph hold against the pod's size limit: its last
+/// write's time, a stored file's record and that file's bytes.
+fn record_bytes(reads: &impl Reads, name: &NamedNode) -> std::result::Result<u64, StorageError> {
+    let mut total = 0u64;
+    for quad in reads.quads(
+        Some(name.as_ref().into()),
+        None,
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        total = total.saturating_add(quad_bytes(&quad?));
+    }
+    Ok(total)
+}
+
+/// What one update changes, against the pod's size limit: everything of each of `whole`, and
+/// the records of each of `folders`. An update that adds or removes a member changes a folder's
+/// records only, and the folder's own triples may be many, so they are not read.
+fn footprints(
+    reads: &impl Reads,
+    whole: &[&NamedNode],
+    folders: &[NamedNode],
+) -> std::result::Result<u64, StorageError> {
+    let mut total = 0u64;
+    for name in whole {
+        total = total.saturating_add(footprint(reads, name)?);
+    }
+    for folder in folders {
+        total = total.saturating_add(record_bytes(reads, folder)?);
+    }
+    Ok(total)
+}
+
+/// Every byte the pod's store counts against its size limit: [`quad_bytes`] of every quad.
+/// Worked out from what the store holds, so it is right after any crash.
+fn usage(store: &Store) -> std::result::Result<u64, StorageError> {
+    let mut total = 0u64;
+    for quad in store.quads_for_pattern(None, None, None, None) {
+        total = total.saturating_add(quad_bytes(&quad?));
+    }
+    Ok(total)
+}
+
+/// The change from `before` to `after` bytes, as a signed count.
+fn change(before: u64, after: u64) -> i64 {
+    let change = i128::from(after) - i128::from(before);
+    i64::try_from(change).unwrap_or(if change < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// Refuse a write that would take the pod past its size limit: `limit` bytes, `used` held,
+/// and this write needs `needs` more, or more than that when its body was not read to the end.
+fn too_large_for_the_pod(pod: &str, limit: u64, used: u64, needs: u64) -> Error {
+    Error::OverBudget {
+        detail: format!(
+            "the write is too large for the pod {pod}, which may hold {limit} bytes and holds \
+             {used}; this write needs at least {needs} more; nothing was written"
+        ),
+    }
+}
+
+/// Refuse a stored file of `len` bytes, or of at least `len` when more of it is still to come,
+/// that cannot fit `target`'s pod now; a replace gives back what the document holds. A check
+/// before the write and without the pod's lock, so that a body that cannot fit is not received:
+/// the update counts exactly.
+fn file_may_fit(pod: &PodStore, target: &Target, len: u64) -> Result<()> {
+    let (limit, used) = (pod.limit(), pod.used()?);
+    // What the document holds is read only when it decides.
+    if used.saturating_add(len) <= limit {
+        return Ok(());
+    }
+    let held = footprint(pod.handle().as_ref(), &target.graph).map_err(storage)?;
+    let grown = change(held, len);
+    if fits(limit, used, grown) {
+        return Ok(());
+    }
+    Err(too_large_for_the_pod(
+        &target.pod,
+        limit,
+        used,
+        grown.unsigned_abs(),
+    ))
+}
+
+/// Whether a write of `change` bytes fits a pod that may hold `limit` and holds `used`. A
+/// write that frees room or keeps the size always fits.
+fn fits(limit: u64, used: u64, change: i64) -> bool {
+    change <= 0 || used.saturating_add(change.unsigned_abs()) <= limit
+}
+
 /// A write condition, as `If-Match` or `If-None-Match` carries it.
 #[derive(Clone)]
 enum Condition {
@@ -2471,10 +2858,24 @@ impl DocumentEndpoint {
             return Err(file::too_large(len));
         }
         let pod = self.0.pod(&target.pod)?;
+        // The size limit, before the body is read when its length is known, and as it is read
+        // when it is not: no more of a body is received than the pod has room for.
+        if let Some(len) = body.len_hint() {
+            file_may_fit(&pod, target, len)?;
+        }
         let mut staged = Staged::new(&pod.content)?;
         let mut chunks = body.into_stream();
+        // What was last found to fit. Asked again each megabyte, since a replace of a large
+        // document in a full pod reads that document each time.
+        let mut may_hold = 0;
         while let Some(chunk) = chunks.next().await {
-            staged.push(&chunk?)?;
+            let chunk = chunk?;
+            let len = staged.len().saturating_add(chunk.len() as u64);
+            if len > may_hold && len <= MAX_FILE_BYTES {
+                file_may_fit(&pod, target, len)?;
+                may_hold = len.saturating_add(1 << 20);
+            }
+            staged.push(&chunk)?;
         }
         drop(chunks);
         let len = staged.len();
@@ -2489,6 +2890,7 @@ impl DocumentEndpoint {
         let graph = target.graph.clone();
         let record_hex = hex.clone();
         let written = self.write_locked(
+            &guard,
             &pod,
             inv,
             target,
@@ -2537,7 +2939,7 @@ impl DocumentEndpoint {
         record: impl FnOnce(&mut Transaction<'_>) + Send + 'static,
     ) -> Result<bool> {
         let guard = pod.lock();
-        let written = self.write_locked(pod, inv, target, conditions, folder, new, record);
+        let written = self.write_locked(&guard, pod, inv, target, conditions, folder, new, record);
         drop(guard);
         let (created, threads) = written?;
         self.0.cut(&threads);
@@ -2556,6 +2958,7 @@ impl DocumentEndpoint {
     #[allow(clippy::too_many_arguments)]
     fn write_locked(
         &self,
+        lock: &std::sync::MutexGuard<'_, ()>,
         pod: &PodStore,
         inv: &Invocation<'_>,
         target: &Target,
@@ -2603,8 +3006,16 @@ impl DocumentEndpoint {
         let asked = inv.request.target.as_str().to_string();
         let twin = twin_path(&target.path).map(|twin| target.sibling(&twin));
         let check = Target::parse(&target.name)?;
-        let written = pod.writer.write(
-            move |txn| -> std::result::Result<(bool, Option<String>, Vec<String>), TxError> {
+        // The size limit counts everything this update changes: the document, and of the
+        // folders above it the ones it makes and the one whose time it moves. Counted in the
+        // update, before it is committed, with the pod's lock held, so no other write moves the
+        // count meanwhile.
+        let (limit, used) = (pod.limit(), pod.used_locked(lock)?);
+        let pod_key = target.pod.clone();
+        type Written = (bool, Option<String>, Vec<String>, i64);
+        let written = pod
+            .writer
+            .write(move |txn| -> std::result::Result<Written, TxError> {
                 if let Some(within) = &conditions.within {
                     if !exists_in(txn, within.as_str())? {
                         return Err(TxError::Refused(folder_missing(within.as_str())));
@@ -2672,6 +3083,9 @@ impl DocumentEndpoint {
                 conditions
                     .check(&name, current.as_deref())
                     .map_err(TxError::Refused)?;
+                let folders: Vec<NamedNode> =
+                    changed.iter().map(NamedNode::new_unchecked).collect();
+                let before = footprints(txn, &[&graph], &folders)?;
                 let old = clear_in(txn, &graph)?;
                 record(txn);
                 txn.insert(&modified_quad(&graph));
@@ -2679,11 +3093,20 @@ impl DocumentEndpoint {
                     touch_in(txn, &NamedNode::new_unchecked(nearest.clone()))?;
                 }
                 insert_folders(txn, &missing);
-                Ok((creating, old, changed))
-            },
-        );
+                let grown = change(before, footprints(txn, &[&graph], &folders)?);
+                if !fits(limit, used, grown) {
+                    return Err(TxError::Refused(too_large_for_the_pod(
+                        &pod_key,
+                        limit,
+                        used,
+                        grown.unsigned_abs(),
+                    )));
+                }
+                Ok((creating, old, changed, grown))
+            });
         match written {
-            Ok((created, old, changed)) => {
+            Ok((created, old, changed, grown)) => {
+                pod.count(grown);
                 pod.forget_grants();
                 if let Some(old) = old.filter(|old| Some(old.as_str()) != new) {
                     pod.collect(&old);
@@ -2735,9 +3158,8 @@ impl DocumentEndpoint {
         if conditions.lists_tags() {
             target.require(inv.capability, Mode::Read, &target.region(pod.handle())?)?;
         }
-        let old = pod
-            .writer
-            .write(move |txn| -> std::result::Result<Vec<String>, TxError> {
+        let (old, freed) = pod.writer.write(
+            move |txn| -> std::result::Result<(Vec<String>, i64), TxError> {
                 let current = current_in(txn, &graph, conditions.lists_tags(), folder.as_ref())?;
                 if current.is_none() {
                     return Err(TxError::Refused(Error::NotFound(format!(
@@ -2759,6 +3181,8 @@ impl DocumentEndpoint {
                 conditions
                     .check(&name, current.as_deref())
                     .map_err(TxError::Refused)?;
+                let folders = [parent.clone()];
+                let before = footprints(txn, &[&graph, &acl], &folders)?;
                 let old = clear_in(txn, &graph)?;
                 // Solid Protocol 0.11.0, section 5.4: "When a contained resource is deleted,
                 // the server MUST also delete the associated auxiliary resources". Its access
@@ -2766,8 +3190,12 @@ impl DocumentEndpoint {
                 // never governed by it.
                 let old_acl = clear_in(txn, &acl)?;
                 touch_in(txn, &parent)?;
-                Ok(old.into_iter().chain(old_acl).collect())
-            })?;
+                // A delete gives its room back: never refused for the size limit.
+                let freed = change(before, footprints(txn, &[&graph, &acl], &folders)?);
+                Ok((old.into_iter().chain(old_acl).collect(), freed))
+            },
+        )?;
+        pod.count(freed);
         pod.forget_grants();
         for old in &old {
             pod.collect(old);
@@ -2874,6 +3302,16 @@ impl DocumentEndpoint {
     }
 }
 
+/// Every refusal of a `Sink` or a `Delete` happens before its store update commits, or is
+/// that update's own refusal, so it wrote nothing: the kernel is told, and keeps what it cached
+/// on the name (ledger #5436).
+fn wrote_nothing_if_refused<T>(inv: &Invocation<'_>, answer: Result<T>) -> Result<T> {
+    if answer.is_err() {
+        inv.nothing_written();
+    }
+    answer
+}
+
 fn ack(text: String) -> Representation {
     Representation::new(ReprType::new("text/plain;charset=utf-8"), text.into_bytes())
 }
@@ -2883,7 +3321,7 @@ impl Endpoint for DocumentEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         // The bytes path: a stored file is read whole, at most MAX_FILE_BYTES. A door reads
         // through `invoke_body` instead, and holds one chunk at a time.
-        let mut answer = self.answer(inv).await?;
+        let mut answer = wrote_nothing_if_refused(inv, self.answer(inv).await)?;
         let body = std::mem::replace(&mut answer.bytes, Body::Bytes(Bytes::new()));
         let bytes = body
             .collect(usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX))
@@ -2892,7 +3330,7 @@ impl Endpoint for DocumentEndpoint {
     }
 
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
-        self.answer(inv).await
+        wrote_nothing_if_refused(inv, self.answer(inv).await)
     }
 
     fn name(&self) -> &str {
@@ -3073,14 +3511,14 @@ impl ContainmentEndpoint {
 impl Endpoint for ContainmentEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         // A list is built in memory, so its body is already whole.
-        let mut answer = self.answer(inv).await?;
+        let mut answer = wrote_nothing_if_refused(inv, self.answer(inv).await)?;
         let body = std::mem::replace(&mut answer.bytes, Body::Bytes(Bytes::new()));
         let bytes = body.collect(usize::MAX).await?;
         Ok(answer.map_body(|_| bytes.to_vec()))
     }
 
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>> {
-        self.answer(inv).await
+        wrote_nothing_if_refused(inv, self.answer(inv).await)
     }
 
     fn name(&self) -> &str {
@@ -3115,6 +3553,173 @@ impl Endpoint for ContainmentEndpoint {
                                 "the folder's path in the pod, empty for the root or ending in \
                                  /, percent-encoding kept",
                             )
+                            .class(XSD_STRING)
+                            .binding(),
+                    )
+                    .input(
+                        ArgSpec::new(ARG_AS)
+                            .summary("the face: text/turtle (the default) or application/ld+json")
+                            .class(XSD_STRING)
+                            .optional(),
+                    )
+                    .output(TURTLE)
+                    .output(JSON_LD)
+                    .fails(FailureClass::Denied)
+                    .fails(FailureClass::Permanent)
+                    .fails(FailureClass::Transient),
+            )
+    }
+}
+
+/// Matches every name under [`DESCRIPTION_PREFIX`].
+struct DescriptionGrammar;
+
+impl Grammar for DescriptionGrammar {
+    fn match_iri(&self, iri: &Iri) -> Option<Bindings> {
+        let pod = iri.as_str().strip_prefix(DESCRIPTION_PREFIX)?;
+        let mut bindings = Bindings::new();
+        bindings.insert("pod", pod);
+        Some(bindings)
+    }
+
+    fn pattern(&self) -> String {
+        format!("{DESCRIPTION_PREFIX}{{pod}}")
+    }
+}
+
+/// A pod's storage description (the note's "The storage description"): a view of the pod's
+/// root, its owner and its size limit, worked out when it is read, never stored and never
+/// written. Reading it needs Read on the region that governs the pod's root, or Control on both
+/// of the root's regions: while the pod's access lists are refused its owner holds Control and
+/// nothing else, and is the one who must be told why.
+struct DescriptionEndpoint(Documents);
+
+impl DescriptionEndpoint {
+    async fn answer(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let name = inv.request.target.as_str();
+        let pod = name.strip_prefix(DESCRIPTION_PREFIX).unwrap_or_default();
+        let not_served = || Error::NotFound(format!("{name} names no pod this server serves"));
+        let root =
+            Target::parse(&format!("{DOCUMENT_PREFIX}{pod}:path:")).map_err(|_| not_served())?;
+        // Refused in the description's own words, before any store is opened, so a refusal
+        // never says whether the pod is served or what it holds.
+        let asked = Target {
+            name: name.to_string(),
+            ..Target::parse(root.graph.as_str())?
+        };
+        // Control on the root's regions is the owner's (or that of someone the lists give it to,
+        // while no refusal stands: `acl::compose` leaves only the owner's when one does).
+        let controls = [
+            Region::Own(root.graph.as_str().to_string()),
+            Region::Inherited(root.graph.as_str().to_string()),
+        ]
+        .iter()
+        .all(|region| permits(inv.capability, Mode::Control, region));
+        if !controls {
+            asked.require_any(inv.capability, Mode::Read, root.graph.as_str())?;
+        }
+        let verb = inv.request.verb;
+        if verb != Verb::Source {
+            return Err(Error::Unsupported {
+                verb: Some(verb),
+                detail: format!(
+                    "{name} is a pod's storage description, which the server works out from the \
+                     pod's record; it cannot be written"
+                ),
+            });
+        }
+        let base = self.0.known(&root).map_err(|_| not_served())?;
+        let face = face(inv.optional_str(ARG_AS)?)?;
+        if !controls {
+            let region = self.0.region_of(pod, root.graph.as_str())?;
+            asked.require(inv.capability, Mode::Read, &region)?;
+        }
+        let store = self.0.pod(pod)?;
+        let record = store.record();
+        let storage = NamedNode::new_unchecked(base);
+        let mut triples = vec![Triple::new(
+            storage.clone(),
+            NamedNode::new_unchecked(RDF_TYPE),
+            NamedNode::new_unchecked(PIM_STORAGE),
+        )];
+        if let Some(owner) = &record.owner {
+            if let Ok(owner) = NamedNode::new(owner.clone()) {
+                triples.push(Triple::new(
+                    storage.clone(),
+                    NamedNode::new_unchecked(SOLID_OWNER),
+                    owner,
+                ));
+            }
+        }
+        let number = |value: u64| {
+            Literal::new_typed_literal(value.to_string(), NamedNode::new_unchecked(XSD_INTEGER))
+        };
+        triples.push(Triple::new(
+            storage.clone(),
+            NamedNode::new_unchecked(SIZE_LIMIT),
+            number(record.limit),
+        ));
+        // What the pod holds moves by the exact size of each write, so it would tell a reader of
+        // the root when a document they may not read was written, and how long it is. Why the
+        // pod's lists give nobody anything names the lists. Both are for who controls the root.
+        if controls {
+            triples.push(Triple::new(
+                storage.clone(),
+                NamedNode::new_unchecked(SIZE_USED),
+                number(store.used()?),
+            ));
+        }
+        drop(store);
+        if controls {
+            if let Some(refusal) = self.0.grant(pod, crate::acl::Agent::Public)?.refused {
+                triples.push(Triple::new(
+                    storage,
+                    NamedNode::new_unchecked(ACCESS_LISTS_REFUSED),
+                    Literal::new_simple_literal(refusal.to_string()),
+                ));
+            }
+        }
+        // Not cached: what the pod holds moves with every write.
+        Ok(Representation::new(
+            ReprType::new(face),
+            serialize(triples, face)?,
+        ))
+    }
+}
+
+#[async_trait]
+impl Endpoint for DescriptionEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        wrote_nothing_if_refused(inv, self.answer(inv).await)
+    }
+
+    fn name(&self) -> &str {
+        "solid-storage-description"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("solid-storage-description")
+            .title("A Solid pod's storage description")
+            .summary(
+                "The pod's root as a pim:Storage, its owner (solid:owner) and its size limit, \
+                 worked out when it is read; never stored and never written. For a caller with \
+                 Control on the pod's root, also the bytes it holds, and why the pod's access \
+                 lists give nobody anything, when they do not. Source serves it as text/turtle \
+                 (the default) or application/ld+json, and needs urn:cap:solid:read on the region \
+                 that governs the pod's root, or urn:cap:solid:control on the root.",
+            )
+            .verb(Verb::Source)
+            .output(TURTLE)
+            .output(JSON_LD)
+            .action(
+                ActionSpec::new(Verb::Source)
+                    .summary("describe a pod's storage")
+                    // Read or Control. A kernel's floor cannot say "either", so the family is
+                    // the one both share, as an addition's is; the mount checks the modes.
+                    .requires("urn:cap:solid:*")
+                    .input(
+                        ArgSpec::new("pod")
+                            .summary("the pod's key")
                             .class(XSD_STRING)
                             .binding(),
                     )
@@ -3245,7 +3850,7 @@ impl AdditionEndpoint {
 #[async_trait]
 impl Endpoint for AdditionEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
-        self.answer(inv).await
+        wrote_nothing_if_refused(inv, self.answer(inv).await)
     }
 
     fn name(&self) -> &str {
@@ -3341,6 +3946,7 @@ mod tests {
         let limits = Limits {
             max_open: 1,
             idle: Duration::from_secs(3600),
+            ..Limits::default()
         };
         let documents = Documents::with_limits(map, dir.path(), limits).unwrap();
         // Holding alice's store is what a request in progress does.
@@ -3350,6 +3956,33 @@ mod tests {
             refused.to_string(),
             "unavailable: all 1 open pod stores are in use; try again shortly"
         );
+    }
+
+    /// Opening a store holds the lock every pod's opening waits for, so what the pod holds is
+    /// not counted then: a read leaves it uncounted, and the first write counts it.
+    #[test]
+    fn a_read_does_not_count_what_the_pod_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = NameMap::by_host(&[("alice", "alice.pods.example", &[][..])]).unwrap();
+        let documents = Documents::new(map, dir.path()).unwrap();
+        let kernel = ikigai_core::Kernel::new(Arc::new(documents.space()));
+        let issue = |request| {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let owner = Capability::root();
+            let answer = kernel.issue(request, &owner);
+            runtime.unwrap().block_on(answer).unwrap()
+        };
+        let name = |path: &str| Iri::parse(format!("{DOCUMENT_PREFIX}alice:path:{path}")).unwrap();
+        issue(ikigai_core::Request::new(Verb::Source, name("")));
+        let pod = documents.pod("alice").unwrap();
+        assert!(pod.used.get().is_none());
+        issue(
+            ikigai_core::Request::new(Verb::Sink, name("card"))
+                .with_arg(ARG_CONTENT, ArgRef::Inline(b"<#a> <#b> <#c> .".to_vec()))
+                .with_arg(ARG_CONTENT_TYPE, ArgRef::Inline(TURTLE.into())),
+        );
+        assert!(pod.used.get().is_some());
+        assert_eq!(pod.used().unwrap(), usage(pod.handle()).unwrap());
     }
 
     /// A write holds the pod's lock for as long as its update takes. A reader that waited for

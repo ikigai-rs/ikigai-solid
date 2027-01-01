@@ -1165,3 +1165,50 @@ async fn a_write_through_one_kernel_ends_what_another_cached() {
     }
     assert!(stale.is_empty(), "{stale:#?}");
 }
+
+/// A refused write wrote nothing, so it ends nothing cached (the folders review, ledger #5436):
+/// another pod's owner refused on Alice's folder, by a write, a delete or a containment write,
+/// leaves Alice's cached answer for the folder and its list in place, and the next read costs no
+/// scan.
+#[tokio::test]
+async fn a_refused_write_leaves_the_folders_answer_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_documents, kernel, cuts) = wired(dir.path());
+    let owner = alice_all();
+    put(&kernel, &owner, &doc("alice", "notes/a"), TURTLE, CARD)
+        .await
+        .unwrap();
+    let bob = Capability::scoped(scopes(
+        &[Mode::Read, Mode::Append, Mode::Write, Mode::Control],
+        "urn:solid:document:pod:bob:path:",
+    ));
+    let folder = doc("alice", "notes/");
+    let reads = || {
+        [
+            request(Verb::Source, &list("alice", "notes/")),
+            request(Verb::Source, &folder),
+        ]
+    };
+    for read in reads() {
+        kernel.issue(read, &owner).await.unwrap();
+    }
+    let cached = || {
+        reads()
+            .iter()
+            .map(|r| kernel.is_cached(r, &owner))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(cached(), vec![true, true]);
+    cuts.lock().unwrap().clear();
+    let refusals = [
+        put(&kernel, &bob, &folder, TURTLE, "").await,
+        delete(&kernel, &bob, &folder).await,
+        delete(&kernel, &owner, &folder).await,
+        put(&kernel, &owner, &list("alice", "notes/"), TURTLE, "").await,
+    ];
+    for refused in refusals {
+        assert!(refused.is_err(), "{}", said(refused));
+    }
+    assert!(cuts.lock().unwrap().is_empty());
+    assert_eq!(cached(), vec![true, true]);
+}

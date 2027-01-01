@@ -354,6 +354,7 @@ async fn a_crash_leaves_the_old_document_or_the_new_one() {
     let limits = Limits {
         max_open: 4,
         idle: Duration::ZERO,
+        ..Limits::default()
     };
     let (documents, kernel) = mount_with(dir.path(), limits);
     let owner = Capability::root();

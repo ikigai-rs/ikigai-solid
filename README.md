@@ -186,6 +186,49 @@ Solid documents.
 
 Access lists come in a later change.
 
+### The storage record, the size limit and the storage description
+
+Build item B8 (ledger #5436).
+
+- **The storage record.** Each pod has one, `urn:solid:storage:pod:{pod}`, in
+  `{root}/{pod_directory(pod)}/storage.json`: its format (`1`), its owner's WebID, its size
+  limit in bytes, its root address and host names (one canonical, from the `NameMap`), the
+  machine that holds it and its store's directory (`store`). It is yours, never the Solid door's:
+  read it with `Documents::record`, name the owner with `Documents::set_owner` and change the
+  limit with `Documents::set_limit`. Each writes the whole file to a new file in the pod's
+  directory and moves it into place, so a crash leaves the old record or the new one. Name the
+  machine with `Documents::on_machine` (default `localhost`), and the limit a new pod gets with
+  `Limits::pod_bytes` (1 GiB by default).
+- **Read first.** The record is read before a pod's store is opened. A record whose `format` is
+  newer than this build reads is refused, with a sentence naming both formats, and nothing of the
+  pod is opened or made. A record that does not read (not JSON, over 64 KiB, a field missing, or
+  another pod's) is refused too: the pod is not served until you fix it, and your log says why.
+  A pod stored before the record existed gets one, once, with what is known: no owner, the
+  default limit.
+- **The owner.** `Documents::grant` gives Control on every region of a pod to the WebID its record
+  names, and to nobody else from the record. A WebID over 512 bytes, or not an absolute IRI, is
+  refused when it is recorded: it could never be granted Control.
+- **The size limit.** Every write is counted in its own store update, before it is committed,
+  with the pod's lock held: its document (triples, or a stored file's record and bytes) and the
+  folders above it it makes or touches, so a write with a very long, deep name is counted for
+  every folder name it stores. Access lists count as well. A write that would pass the limit is
+  refused (`over budget:`, for the door's `507 Insufficient Storage`) and writes nothing. A stored
+  file is refused before its bytes are read when its length is known, and otherwise as soon as
+  it has more than the pod has room for. A delete, a smaller replace
+  and anything that does not grow the pod always go, also past a limit you lowered. The count is
+  never written down: it is worked out from the whole store by the first write after the store
+  opens, so a crash cannot leave it wrong. `Documents::used` gives it.
+- **The storage description**, `urn:solid:storage-description:pod:{pod}`: a view, Turtle or
+  JSON-LD, of the pod's root as a `pim:Storage`, its owner (`solid:owner`) and its limit
+  (`urn:solid:term:size-limit-bytes`). Reading it needs Read on the region that governs the root,
+  or Control on both of the root's regions, which is all the owner holds while the pod's access
+  lists give nobody anything. A caller with that Control also gets what the pod holds
+  (`urn:solid:term:size-used-bytes`), which moves with every write, private ones included, and why
+  the lists give nobody anything, when they do not (`urn:solid:term:access-lists-refused`). The
+  terms are defined in `storage::TERMS`.
+  `Documents::links` gives the door each answer's `Link` relations: the description for every
+  name in the pod, and for the root also `type` `pim:Storage` and `solid:owner`.
+
 ## Solid Protocol 0.12
 
 This server follows [Solid Protocol 0.11.0](https://solidproject.org/TR/2024/protocol-20240512)
@@ -258,7 +301,10 @@ read (access lists, ledger #5432). So this server is not yet an LDN receiver.
 - Stored files: a sweep of a pod's content store runs when its store opens, under the lock that
   covers every pod's opening, so a pod with very many files opens more slowly and delays other
   pods' first requests meanwhile.
-- Stored files: there is no quota yet (build item B8). Each file is bounded, but not the pod.
+- The size limit: the first write after a pod's store opens reads the whole store, to count
+  what it holds, and the pod's other writes wait for it. Uploads still arriving are not counted
+  until they are written. Two documents with the same bytes share them on disk, and each is counted for them.
+- The storage description lists no notification services yet (build item B9).
 - Stored files: on a system other than Unix, a reader that opened a file before it was deleted
   is not promised the whole of it.
 - Documents: a write's time is kept to the millisecond. Two writes in the same millisecond have
