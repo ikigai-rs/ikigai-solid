@@ -13,6 +13,7 @@ pub mod document;
 pub mod fetch;
 pub mod file;
 pub mod storage;
+pub mod template;
 
 use oxiri::{Iri, IriRef};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};

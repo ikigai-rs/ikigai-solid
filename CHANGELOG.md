@@ -5,6 +5,19 @@ the release that carries it.
 
 ## Unreleased
 
+- **A new pod starts with a profile, preferences and type indexes** (build item B13, ledger
+  #5443; new module `ikigai_solid::template`). `Documents::start_pod(pod, owner, &template)`
+  names the owner in the pod's storage record and writes the template's documents, their access
+  lists and the folders above them in one store update. `Template::standard()` holds a profile
+  (`/profile/card`, linking `pim:preferencesFile` and `solid:publicTypeIndex`), a preferences
+  file (`/settings/prefs.ttl`, linking `solid:privateTypeIndex`), a public and a private
+  [type index](https://solid.github.io/type-indexes/), and the root's access list. The profile
+  and the public index are readable by anyone; everything else is the owner's alone. The
+  template is data: `Template::from_json` reads an operator's own (at most 256 KiB and 64
+  documents; the owner's WebID written `<urn:solid:template:owner>`). A pod that holds anything
+  but its empty root is refused, `conflict:`, with nothing changed; a template that does not
+  parse, or an update that fails part way (the size limit included), leaves no documents and the
+  record's owner as it was. New sentences are in `ACCESSIBILITY.md`.
 - **Each pod has a storage record, a size limit and a storage description** (build item B8,
   ledger #5436; new module `ikigai_solid::storage`). The record, `urn:solid:storage:pod:{pod}`,
   is a file beside the pod's store, `storage.json`: format `1`, the owner's WebID, the size

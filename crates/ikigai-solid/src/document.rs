@@ -1056,6 +1056,190 @@ impl Documents {
         Ok(record)
     }
 
+    /// Start `pod` for `owner` from `template` (build item B13, ledger #5443): name `owner` in
+    /// the pod's storage record and write every document and access list of the template, and
+    /// the folders above them, in one store update. The operator's, never the Solid door's.
+    ///
+    /// Every body is parsed, and every path checked, before the pod's store is opened. Refused,
+    /// with nothing written and the record as it was, when the pod already holds anything but
+    /// its empty root (`conflict:`), when the template does not fit the pod's size limit
+    /// (`over budget:`), or when the update fails part way: a failure leaves no pod.
+    pub fn start_pod(
+        &self,
+        pod: &str,
+        owner: &str,
+        template: &crate::template::Template,
+    ) -> Result<crate::storage::Record> {
+        self.served_pod(pod)?;
+        crate::storage::check_owner(owner)?;
+        let owner_node = NamedNode::new(owner).map_err(|_| Error::InvalidArgument {
+            name: "owner".to_string(),
+            detail: "malformed: an owner's WebID is an absolute IRI, and this one is not; \
+                     nothing was recorded"
+                .to_string(),
+        })?;
+        let root = format!("{DOCUMENT_PREFIX}{pod}:path:");
+        let root_address =
+            self.inner.map.url(&root).ok_or_else(|| {
+                Error::NotFound(format!("{root} names no pod this server serves"))
+            })?;
+        let bad_path = |path: &str, why: &str| Error::InvalidArgument {
+            name: "template".to_string(),
+            detail: format!("the template's path {path:?} {why}; nothing was written"),
+        };
+        // Everything of the template, parsed, before the store is opened.
+        let mut graphs: Vec<(NamedNode, Vec<Triple>)> = Vec::new();
+        let mut paths = std::collections::BTreeSet::new();
+        let mut lists = Vec::new();
+        for entry in &template.documents {
+            if entry.turtle.len() > MAX_DOCUMENT_BYTES {
+                return Err(bad_path(
+                    &entry.path,
+                    "holds a body over the size of a document",
+                ));
+            }
+            let address = format!("{root_address}{}", entry.path);
+            let name = self
+                .inner
+                .map
+                .name(&address)
+                .filter(|name| self.inner.map.url(name).as_deref() == Some(address.as_str()))
+                .ok_or_else(|| bad_path(&entry.path, "names nothing this pod can hold"))?;
+            let triples = parse(entry.turtle.as_bytes(), TURTLE, &address).map_err(|e| {
+                bad_path(
+                    &entry.path,
+                    &format!("does not hold Turtle this server reads: {e}"),
+                )
+            })?;
+            match name.strip_prefix(&format!("{ACL_PREFIX}{pod}:path:")) {
+                Some(subject) => lists.push((entry.path.clone(), subject.to_string())),
+                None => {
+                    paths.insert(entry.path.clone());
+                }
+            }
+            graphs.push((
+                NamedNode::new_unchecked(name),
+                crate::template::with_owner(triples, &owner_node),
+            ));
+        }
+        let mut folders = std::collections::BTreeSet::new();
+        for path in &paths {
+            folders.extend(folders_above(path).into_iter().map(str::to_string));
+        }
+        folders.insert(String::new());
+        // Solid Protocol 0.11.0, section 3.1: "If two URIs differ only in the trailing slash,
+        // and the server has associated a resource with one of them, then the other URI MUST
+        // NOT correspond to another resource." Nor may a document have members.
+        for path in paths.iter().chain(folders.iter()) {
+            if let Some(twin) = twin_path(path) {
+                if paths.contains(&twin) || folders.contains(&twin) {
+                    return Err(bad_path(
+                        path,
+                        "is also written with or without a final slash",
+                    ));
+                }
+            }
+        }
+        for (path, subject) in &lists {
+            if !paths.contains(subject) && !folders.contains(subject) {
+                return Err(bad_path(
+                    path,
+                    "is the access list of nothing the template holds",
+                ));
+            }
+        }
+        let folder_names: Vec<NamedNode> = folders
+            .iter()
+            .filter(|path| !paths.contains(*path))
+            .map(|path| NamedNode::new_unchecked(format!("{root}{path}")))
+            .collect();
+
+        let pod_store = self.pod(pod)?;
+        let guard = pod_store.lock();
+        let started = || {
+            Error::Conflict(format!(
+                "the pod {pod} has been started already: it holds more than its empty root; \
+                 nothing was written"
+            ))
+        };
+        if holds_more_than_root(pod_store.handle().as_ref(), &root).map_err(storage)? {
+            return Err(started());
+        }
+        // The record first, so that the documents never stand without their owner; put back as
+        // it was when the update fails.
+        let before = pod_store.record();
+        let mut record = before.clone();
+        record.owner = Some(owner.to_string());
+        if let Some((root, canonical, aliases)) = self.inner.map.hosts(pod) {
+            (record.root, record.canonical, record.aliases) = (root, canonical, aliases);
+        }
+        record.machine.clone_from(&self.inner.machine);
+        let directory = self.inner.root.join(pod_directory(pod)?);
+        crate::storage::write(&directory, &record)?;
+        let (limit, used) = (pod_store.limit(), pod_store.used_locked(&guard)?);
+        let names: Vec<NamedNode> = graphs
+            .iter()
+            .map(|(name, _)| name.clone())
+            .chain(folder_names.iter().cloned())
+            .collect();
+        let pod_key = pod.to_string();
+        let written = pod_store
+            .writer
+            .write(move |txn| -> std::result::Result<i64, TxError> {
+                if holds_more_than_root(txn, &format!("{DOCUMENT_PREFIX}{pod_key}:path:"))? {
+                    return Err(TxError::Refused(Error::Conflict(format!(
+                        "the pod {pod_key} has been started already: it holds more than its \
+                         empty root; nothing was written"
+                    ))));
+                }
+                let whole: Vec<&NamedNode> = names.iter().collect();
+                let before = footprints(txn, &whole, &[])?;
+                for name in &names {
+                    clear_in(txn, name)?;
+                    txn.insert(&modified_quad(name));
+                }
+                for (name, triples) in &graphs {
+                    for triple in triples {
+                        txn.insert(&triple.clone().in_graph(name.clone()));
+                    }
+                }
+                let grown = change(before, footprints(txn, &whole, &[])?);
+                if !fits(limit, used, grown) {
+                    return Err(TxError::Refused(too_large_for_the_pod(
+                        &pod_key,
+                        limit,
+                        used,
+                        grown.unsigned_abs(),
+                    )));
+                }
+                Ok(grown)
+            });
+        let grown = match written {
+            Ok(grown) => grown,
+            Err(error) => {
+                if let Err(put_back) = crate::storage::write(&directory, &before) {
+                    tracing::error!(pod, %put_back, "a pod's storage record was not put back after its start failed");
+                }
+                return Err(error.into());
+            }
+        };
+        pod_store.count(grown);
+        *pod_store
+            .record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = record.clone();
+        pod_store.forget_grants();
+        drop(guard);
+        let mut threads = vec![acl_thread(pod), description_name(pod)];
+        for path in paths.iter().chain(folders.iter()) {
+            let name = format!("{root}{path}");
+            threads.extend(containment_name(&name));
+            threads.push(name);
+        }
+        self.cut(&threads);
+        Ok(record)
+    }
+
     /// The canonical `https` address of `target`, which also checks that the map holds its pod
     /// and that its path is one the map would give out. Refused before any store is opened.
     fn known(&self, target: &Target) -> Result<String> {
@@ -1422,6 +1606,26 @@ impl Reads for Transaction<'_> {
     ) -> QuadIter<'_> {
         self.quads_for_pattern(subject, predicate, None, graph)
     }
+}
+
+/// Whether a pod's store holds anything but its empty root `root`: another document, folder
+/// or access list, or triples of the root's own.
+fn holds_more_than_root(reads: &impl Reads, root: &str) -> std::result::Result<bool, StorageError> {
+    let root = NamedNodeRef::new_unchecked(root);
+    for quad in reads.quads(
+        None,
+        Some(NamedNodeRef::new_unchecked(MODIFIED)),
+        Some(GraphNameRef::DefaultGraph),
+    ) {
+        if quad?.subject.as_ref() != NamedOrBlankNodeRef::from(root) {
+            return Ok(true);
+        }
+    }
+    Ok(reads
+        .quads(None, None, Some(GraphNameRef::NamedNode(root)))
+        .next()
+        .transpose()?
+        .is_some())
 }
 
 /// Whether the document or folder `name` exists: whether it has a last write's time.
