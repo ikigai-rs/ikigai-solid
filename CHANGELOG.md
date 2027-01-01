@@ -5,6 +5,12 @@ the release that carries it.
 
 ## Unreleased
 
+- **A design note for showing one private file to someone with no account**
+  (`docs/design/one-file-link.md`, ledger #5447). It recommends a link to one stored file: read
+  only, pinned to the file's content, at most 90 days, withdrawn by deleting it, stored as a hash,
+  served on a host name of its own that says nothing about the pod, and counted without recording
+  who read it. It compares making the file public and OpenID for Verifiable Presentations, has a
+  `## Tokens` section and lists build items S1 to S6. Nothing is built, and no behavior changes.
 - **Each pod has a storage record, a size limit and a storage description** (build item B8,
   ledger #5436; new module `ikigai_solid::storage`). The record, `urn:solid:storage:pod:{pod}`,
   is a file beside the pod's store, `storage.json`: format `1`, the owner's WebID, the size
