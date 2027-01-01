@@ -144,11 +144,15 @@ fn too_many(documents: usize) -> Result<()> {
 }
 
 /// Whether `iri` is the owner's placeholder, or another IRI of it: the `urn:` scheme and the
-/// `solid` namespace are any case (RFC 8141, section 3.1), and a fragment or a longer name of it
-/// is still the placeholder, left where it was not replaced.
+/// `solid` namespace are any case (RFC 8141, section 3.1), and a fragment, a query or a name
+/// below it is still the placeholder, left where it was not replaced. A longer word is not.
 fn is_placeholder(iri: &str) -> bool {
     iri.get(..OWNER.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(OWNER))
+        && matches!(
+            iri.as_bytes().get(OWNER.len()),
+            None | Some(b'#' | b'?' | b'/' | b':')
+        )
 }
 
 fn term_holds_placeholder(term: &Term) -> bool {

@@ -1279,9 +1279,11 @@ impl Documents {
 
     /// Run a template's access lists through the composition a pod's grant is made by, for
     /// `owner` and without the Control the storage record gives, so that a start never leaves
-    /// a pod whose lists the server refuses, or whose owner cannot use it. `lists` holds each
-    /// list's template path, the path it governs and its index in `graphs`; a group document
-    /// is read from the template itself, and any other is in another pod.
+    /// a pod whose lists the server refuses, or whose root list gives the owner no Control.
+    /// It does not check that the owner can read or write: an operator may leave that to the
+    /// owner, who has the Control to add it. `lists` holds each list's template path, the path
+    /// it governs and its index in `graphs`. A group document is read from the template; one
+    /// in this pod that the template does not hold has no members yet, as in a running pod.
     fn check_template_lists(
         &self,
         pod: &str,
@@ -1297,10 +1299,13 @@ impl Documents {
                 .map
                 .name(address)
                 .filter(|name| name.starts_with(root))
-                .and_then(|name| graphs.iter().find(|(graph, _)| graph.as_str() == name))
-                .map_or(Group::Elsewhere, |(name, triples)| Group::Stored {
-                    name: name.as_str().to_string(),
-                    triples: triples.clone(),
+                .map_or(Group::Elsewhere, |name| {
+                    let triples = graphs
+                        .iter()
+                        .find(|(graph, _)| graph.as_str() == name)
+                        .map(|(_, triples)| triples.clone())
+                        .unwrap_or_default();
+                    Group::Stored { name, triples }
                 })
         };
         let mut composition = Composition::new(pod, Agent::WebId(owner), &group);

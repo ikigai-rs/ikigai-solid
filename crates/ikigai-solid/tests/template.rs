@@ -657,9 +657,10 @@ async fn the_shipped_links_stay_in_the_pod_on_either_map() {
 
 /// Point 2: a template's access lists are run through the composition a pod's grant is made
 /// by, for the owner without the Control the record gives, before the store is opened. Web
-/// Access Control 1.0.0, section 4.2: "An ACL resource MUST contain at least one
-/// Authorization"; a list the server refuses gives nobody anything, so a pod started with one
-/// would be its owner's to fix, with nothing to read or write.
+/// Access Control 1.0.0, section 3.2: "The ACL resource of the root container MUST include an
+/// Authorization allowing the `acl:Control` access privilege (`acl:Control` access mode)."
+/// A list the server refuses gives nobody anything, so a pod started with one would be its
+/// owner's to fix, with nothing to read or write.
 #[tokio::test]
 async fn a_template_whose_access_lists_are_refused_is_not_started() {
     let dir = tempfile::tempdir().unwrap();
@@ -755,6 +756,43 @@ async fn a_template_whose_access_lists_are_refused_is_not_started() {
     }
 }
 
+/// A root list may name a group in its own pod whose document the template does not hold: the
+/// group has no members yet, as in a running pod. A group on another origin is refused.
+#[tokio::test]
+async fn a_list_may_name_a_group_of_its_own_pod_that_is_not_there_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let (documents, _kernel) = wired(dir.path());
+    let list = |group: &str| {
+        with(
+            ".acl",
+            Some(&format!(
+                "@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n\
+                 <#o> a acl:Authorization; acl:agent <urn:solid:template:owner>; \
+                 acl:accessTo <./>; acl:default <./>; \
+                 acl:mode acl:Read, acl:Write, acl:Control.\n\
+                 <#g> a acl:Authorization; acl:agentGroup <{group}>; acl:accessTo <./>; \
+                 acl:mode acl:Read."
+            )),
+        )
+    };
+    let refused = documents
+        .start_pod(
+            "alice",
+            ALICE_ID,
+            &list("https://elsewhere.example/friends#f"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("uses acl:agentGroup in another pod"),
+        "{refused}"
+    );
+    assert!(!dir.path().join("alice").exists());
+    documents
+        .start_pod("alice", ALICE_ID, &list("groups/friends#f"))
+        .unwrap();
+}
+
 /// Point 4: a start makes the two checks the door makes on a body. Solid Protocol 0.11.0,
 /// section 5.3: "Servers MUST NOT allow HTTP PUT or PATCH on a container to update its
 /// containment triples"; and a stored document is served as JSON-LD too.
@@ -822,6 +860,17 @@ async fn a_placeholder_left_in_a_body_is_refused() {
         );
     }
     assert!(!dir.path().join("alice").exists());
+    // A longer word that begins the same way is another name, not the placeholder.
+    documents
+        .start_pod(
+            "alice",
+            ALICE_ID,
+            &with(
+                "settings/left",
+                Some("<> <#p> <urn:solid:template:ownership>."),
+            ),
+        )
+        .unwrap();
 }
 
 /// Point 7: the bounds `from_json` keeps hold for a template built in Rust too.
