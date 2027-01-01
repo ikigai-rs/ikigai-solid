@@ -32,8 +32,8 @@ Read on 2027-01-01:
   `file.rs` (stored files by BLAKE3 digest, `STORED_FILE_HEADERS`), `document.rs`,
   `storage.rs` (the owner in the storage record).
 - Web Access Control, version 1.0.0 (the note's target, decision 1).
-- OpenID for Verifiable Presentations 1.0, approved as an OpenID Final Specification (vote
-  closed 2025-07-01): <https://openid.net/specs/openid-4-verifiable-presentations-1_0-final.html>.
+- OpenID for Verifiable Presentations 1.0, approved as an OpenID Final Specification (announced
+  2025-07-10): <https://openid.net/specs/openid-4-verifiable-presentations-1_0-final.html>.
   Only its status was checked for this note; its text was not re-read.
 
 ## Three ways compared
@@ -133,8 +133,9 @@ because the record holds a path, not a full name, and the pod comes from the ind
 **Nothing beyond the file's bytes and its media type.** The answer to a successful read is:
 
 - `200`, the bytes, `Content-Type` as stored, `Content-Length`;
-- `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff`, for every type
-  (`STORED_FILE_HEADERS`, the host note's decision 23: "Uploaded files cannot act as their reader");
+- `X-Content-Type-Options: nosniff` for every type, and `Content-Security-Policy: sandbox` for
+  every type but `application/pdf` (`STORED_FILE_HEADERS` sets both for every type, the host note's
+  decision 23: "Uploaded files cannot act as their reader"; why a PDF differs is below, decision L8);
 - `Referrer-Policy: no-referrer`, `Cache-Control: no-store, private`, and `X-Robots-Tag: noindex`;
 - `Content-Disposition: inline`, with the file name **only if the owner gave one when making the
   link** (decision L6); never the path's last segment.
@@ -144,6 +145,16 @@ description), no `WAC-Allow`, no `ETag` and no `Last-Modified` (each is derived 
 `Location`, no redirect to the file's address, no owner WebID, no pod host name. The share host is
 one for every pod, so the host name does not say which pod, and it carries no sign-in, so no Solid
 session cookie or token is ever sent to it and nothing served there can use one.
+
+**A PDF under `sandbox` does not open in Chrome.** Measured on 2027-01-01: one PDF served twice
+from a local address, with the same headers but for the policy. Chrome's viewer started for the
+plain answer, and the page stayed blank for the one with `Content-Security-Policy: sandbox`. The
+certificate this note is about is usually a PDF, so the link would show the employer nothing. The
+policy exists to stop a stored page from running script as the host. A PDF runs none there: the
+browser's viewer is a program of the browser's own, with no access to the host's pages. So a PDF is
+served without `sandbox` and keeps `nosniff`, but only when its bytes begin with `%PDF-`: anything
+else named `application/pdf` keeps the policy. The same headers go on a pod's own files, so an owner
+who opens their own PDF meets the same blank page (decision L8 covers both).
 
 **One refusal for every failure.** An unknown, malformed, expired or withdrawn secret, a changed or
 deleted file, an owner who lost Read, a pod that fails closed or has links off, a record that does
@@ -161,10 +172,13 @@ cannot be guessed anyway, and the limit protects the store.
   it twice would each spend a single-use link, and the real reader would be refused. An optional
   limit (at least 3) is allowed.
 - **Withdrawn by the owner** deleting the record (`Delete` on
-  `urn:solid:share:pod:{pod}:id:{digest}`), which removes its index entry in the same write and cuts
-  both names. Nothing caches a positive answer past that cut, so the next read fails.
-- **Also withdrawn, with no action from the owner:** the file is deleted (its links are deleted in
-  the same write, as its access list is, host note section 2), the file is changed (step 6), the
+  `urn:solid:share:pod:{pod}:id:{digest}`), then its index entry, and cutting both names. The record
+  and the index are in two stores, so this is two writes, the record first: from that moment every
+  read fails at step 3, and an index entry left by a crash names a record that is not there. The
+  sweep removes it. Making a link writes the record first too, so a crash leaves a link that
+  nobody can reach. Nothing caches a positive answer past that cut, so the next read fails.
+- **Also withdrawn, with no action from the owner:** the file is deleted (its links' records are
+  deleted in the same write, as its access list is, host note section 2, and the index entries after), the file is changed (step 6), the
   owner loses Read (step 7), the pod is deleted (B15 removes the index entries), or the lifetime
   ends. An expired record is removed by the first read after its end and by a sweep when the pod's
   store opens, as `file.rs` sweeps bytes.
@@ -177,9 +191,15 @@ cannot be guessed anyway, and the limit protects the store.
   `tracing` span or event on that route carries the URI, and no error sentence on it echoes the
   address. A test captures the host's log during a read and a refused read, and finds neither the
   secret nor its digest (build item S3).
-- **`Referer`.** The served file is sandboxed, so it runs no script and opens with no origin; its
-  answer carries `Referrer-Policy: no-referrer`, so a link followed from inside it (a PDF's link, an
-  image's) sends no `Referer`. The host's own refusal page has no links to other sites at all.
+- **A proxy in front of the server.** The host does not control its log, and a proxy usually writes
+  each request's full path, so it would keep every secret in the clear. The server cannot check
+  this. The operator's guide therefore says, for the share host's name, to turn off the access log
+  or to leave the path out of it, and to do the same for the error log, which some proxies write
+  separately. It gives the lines for the proxy this project deploys with, and a check the operator
+  runs: read a link once, then search the logs for it (build item S5).
+- **`Referer`.** A served file other than a PDF is sandboxed, so it runs no script and opens with no
+  origin. Every answer carries `Referrer-Policy: no-referrer`, so a link followed from inside it
+  sends no `Referer`. The host's own refusal page has no links to other sites at all.
 - **At rest.** Only the digest of the secret is stored, in the record's name and the index. The
   secret itself is shown to the owner once, when the link is made, and never again: a lost link
   is deleted and made anew.
@@ -191,8 +211,8 @@ cannot be guessed anyway, and the limit protects the store.
 **Why a path, not the fragment.** A secret after `#` never reaches the server, a proxy or a
 `Referer`, but then a script the host serves must read it and send it back, so the link would not
 work without script, with `curl`, or in a PDF viewer's own fetch. The path, with the rules above,
-reaches the same places the fragment keeps it from only through the host's own logs, which the host
-controls. Decision L1 keeps this open.
+reaches the same places the fragment keeps it from only through logs: the host's own, which it
+controls, and a proxy's, which the operator controls. Decision L1 keeps this open.
 
 ### What the owner sees
 
@@ -200,7 +220,9 @@ For each of their links: the file's path, the name given to the reader if any, w
 when it ends, whether it is still served and, if not, why (in words, from the refusal's reason),
 and **one number: how many times it was read**. Never who, never from where, never when each read
 happened, never with what browser. The count is one integer in the record, raised in a store
-update of its own, which records nothing else; a link preview counts as a read, and the owner's view says so.
+update of its own, which records nothing else. A `GET` that is answered with the file counts as one
+read; a `HEAD` does not, and `Range` is not offered, so a viewer that reads in pieces is not counted
+many times. A link preview counts as a read, and the owner's view says so.
 
 The count tells the owner that the person they sent the link to opened it. That is the aggregate
 the owner asked for by sending it to one person; the host adds nothing to it. The project's rule
@@ -262,11 +284,11 @@ B8 (the storage record). Sizes are rough.
 
 | # | Item | Bound and done-when |
 |---|---|---|
-| S1 | The link's record and index: `urn:solid:share:…`, made and deleted by the owner, removed with the file and with the pod | Tests: only the owner makes, lists and deletes; another pod's owner is refused with the answer for a name that does not exist; deleting the file deletes its links and index entries in one write; an RDF document is refused; at most 256 live links per pod and 90 days. Small. |
-| S2 | The read path, steps 1 to 8 | Tests, one per step, each failing with the identical `404`; the answer's headers exactly as listed, and no `Link`, `WAC-Allow`, `ETag` or `Last-Modified`; an access list edit removing the owner's Read ends a link at its next read; a changed file is not served; `405` for every other method with no lookup. Small to medium. |
+| S1 | The link's record and index: `urn:solid:share:…`, made and deleted by the owner, removed with the file and with the pod | Tests: only the owner makes, lists and deletes; another pod's owner is refused with the answer for a name that does not exist; deleting the file deletes its links' records in the same write and their index entries after; a crash between the two, in each order, leaves no link that is served and is swept; an RDF document is refused; at most 256 live links per pod and 90 days. Small. |
+| S2 | The read path, steps 1 to 8 | Tests, one per step, each failing with the identical `404`; the answer's headers exactly as listed, a PDF's included, a page of script named `application/pdf` keeps `sandbox`, a link followed from inside a PDF is checked in a browser to send no `Referer`, and no `Link`, `WAC-Allow`, `ETag` or `Last-Modified`; an access list edit removing the owner's Read ends a link at its next read; a changed file is not served; `405` for every other method with no lookup. Small to medium. |
 | S3 | Secrets out of logs | A captured `tracing` log of a served read and a refused read holds neither the secret nor its digest; refusal sentences added to `ACCESSIBILITY.md`. Small. |
 | S4 | The count and the owner's view | One integer per link, raised with no other record; the view lists each link, its state and why, in words. Small. |
-| S5 | The share host in the door (B7) | Configured by the operator, refused if it equals or is under the pods' domain or the sign-in domain; TLS only, no `http` redirect; per-address limit of failed lookups kept in memory only. Small. |
+| S5 | The share host in the door (B7) | Configured by the operator, refused if it equals or is under the pods' domain or the sign-in domain; TLS only, no `http` redirect; per-address limit of failed lookups kept in memory only; the operator's guide for a proxy's access and error logs, with the check, run once against the proxy this project deploys with. Small. |
 | S6 | The operator's and owner's switch | Links off for a pod stops every link at once and keeps the records. Small. |
 
 ## Deferrals
@@ -313,3 +335,6 @@ None of these is decided. Each is a recommendation.
   sent.
 - **L6. The reader sees a file name only if the owner gives one.** *Recommended.*
 - **L7. OpenID for Verifiable Presentations is deferred** with the trigger above. *Recommended.*
+- **L8. A PDF is served without `sandbox`**, on the share host and for a pod's own files, when its
+  bytes begin with `%PDF-`. *Recommended.* It narrows the host note's decision 23. The
+  alternative is to offer a PDF as a download, which keeps the policy and costs the reader a step.
