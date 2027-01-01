@@ -281,6 +281,48 @@ access, which this request does not have`, the same words whether the document e
   and this one takes {size}; nothing was recorded`, reached only by a map that gives one pod
   host names of more than 64 KiB.
 
+**A new pod's first files, from a template** (build item B13, ledger #5443). For the operator,
+each pinned exactly by `the_template_sentences` in `crates/ikigai-solid/tests/template.rs`
+unless another test is named; none repeats a body, and each names the template's own path:
+
+- `conflict: the pod {pod} has been started already: it holds more than its empty root; nothing
+  was written` (`starting_a_pod_twice_is_refused_and_changes_nothing`);
+- `invalid argument `template`: the template's path "{path}" is also written with or without a
+  final slash; nothing was written`;
+- `invalid argument `template`: the template's path "{path}" is the access list of nothing the
+  template holds; nothing was written`;
+- `invalid argument `template`: the template's path "{path}" names nothing this pod can hold;
+  nothing was written`;
+- `invalid argument `template`: the template's path "{path}" does not hold Turtle this server
+  reads: {the parser's words}` (the prefix is pinned; the parser's words are the existing
+  document refusals);
+- `invalid argument `template`: the template's path "{path}" holds a body over the size of a
+  document` (not pinned: it needs a 16 MiB body);
+- `invalid argument `template`: the template's path "{path}" is an access list this server
+  refuses: {the access list's refusal sentence, above}; nothing was written`,
+  `invalid argument `template`: the template holds no access list for the pod's root, ".acl";
+  nothing was written` and `invalid argument `template`: the template's path "{path}" does not
+  give the owner Control of the pod's root; nothing was written`
+  (`a_template_whose_access_lists_are_refused_is_not_started`);
+- `invalid argument `template`: the template's path "{path}" says ldp:contains about a folder,
+  whose members the server lists; nothing was written` and `invalid argument `template`: the
+  template's path "{path}" cannot be served as application/ld+json: {the serializer's words}`
+  (`a_start_checks_a_body_as_the_door_does`; the second's prefix is pinned);
+- `invalid argument `template`: the template's path "{path}" still holds the owner's placeholder
+  <urn:solid:template:owner> where it is not replaced; nothing was written`
+  (`a_placeholder_left_in_a_body_is_refused`);
+- when a template is read: `too long: a template may take at most 262144 bytes, and this one
+  takes {size}`, `the template is not JSON: {serde_json's words}`, `the template is in format
+  {format}, and this server reads format 1`, `the template has no `format``, `the template has
+  no `documents` list`, `document {n} of the template is not a `path` and a `turtle` string`,
+  `the template holds the path "{path}" more than once` and `the template holds {n} documents,
+  and at most 64 are read`, each after `invalid argument `template`: `; the last two also when a
+  template built in Rust is started (`a_template_built_in_rust_is_bounded_too`);
+- a template that does not fit the pod's size limit is refused with the existing `over budget:`
+  sentence above (`a_failure_part_way_leaves_no_pod`).
+
+The profile, preferences file and type indexes it writes are Turtle, data for apps.
+
 Still to come, each listed here with its form and its test when it arrives:
 
 - the sentences that refuse (an access rule it will not store, a sign-in it does not accept),
@@ -312,7 +354,7 @@ and not yet served. None has been reviewed with a screen reader.
 |---|---|---|
 | Operator instructions use words for each hosting option | Pass | Manual review of the README section “Pod addresses” and the address tests listed above |
 | Configuration error sentences pinned by tests | Pass | `host_table_errors_explain_the_problem` |
-| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; additions': `addition_sentences_are_plain_words`, `crates/ikigai-solid/tests/addition.rs`; access lists': `the_refusal_sentences`, `crates/ikigai-solid/tests/acl.rs`; the storage record's, the size limit's and the description's: the tests named beside each, `crates/ikigai-solid/tests/storage.rs`; run by `cargo test` |
+| Refusal sentences pinned by tests | Pass | the fetcher's sentences: `refusal_sentences_are_plain_words`, `crates/ikigai-solid/tests/fetch.rs`; the document mount's: `document_sentences_are_plain_words`, `crates/ikigai-solid/tests/document.rs`; folders': `folder_sentences_are_plain_words` and the tests named beside each sentence, `crates/ikigai-solid/tests/folder.rs`; additions': `addition_sentences_are_plain_words`, `crates/ikigai-solid/tests/addition.rs`; access lists': `the_refusal_sentences`, `crates/ikigai-solid/tests/acl.rs`; a new pod's template's: `the_template_sentences` and the tests named beside each, `crates/ikigai-solid/tests/template.rs`; the storage record's, the size limit's and the description's: the tests named beside each, `crates/ikigai-solid/tests/storage.rs`; run by `cargo test` |
 | Refusal sentences read by a screen reader | Blocked | no screen-reader session has been run; the sentences are not yet served by any host |
 | Text faces read by a screen reader | Blocked | the document mount serves Turtle and JSON-LD faces, which are data for apps rather than text for people; no human-readable face exists yet, and no screen-reader session has been run |
 
@@ -365,6 +407,7 @@ output people read.
 - 2026-12-31: why a pod's access lists give nobody anything (ledger #5432, part 1).
 - 2026-12-31: the storage record's, the size limit's and the storage description's sentences
   (build item B8, ledger #5436).
+- 2027-01-01: a new pod's template's sentences for the operator (build item B13, ledger #5443).
 
 ## References
 
